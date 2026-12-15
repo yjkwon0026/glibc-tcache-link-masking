@@ -2,7 +2,7 @@
 
 This [patch](glibc-2.39-enhanced-safe-linking.patch) changes how glibc 2.39 protects links between freed chunks in tcache and fastbins. It stores a literal `NULL` at the end of each list and varies the Safe-Linking shift for entries with a successor. All changes are confined to `malloc/malloc.c`.
 
-[Apply the patch](#apply-the-patch) · [Reproduce the results](#reproduce-the-results)
+[Security proofs](security/README.md) · [PDF](security/proofs.pdf) · [Apply the patch](#apply-the-patch) · [Reproduce the results](#reproduce-the-results)
 
 ## Threat model
 
@@ -41,6 +41,8 @@ Even when several addresses remain plausible, a single guess can succeed. The se
 An attempt succeeds if tampering causes `malloc` to return an attacker-chosen address outside the set of valid results for that request. Rejection or process termination before that return counts as failure. We exclude retries from this measure without assuming that every failed attempt terminates the process.
 
 ## What the patch protects
+
+The [proof report](security/README.md) covers the link representation, sequential list operations and fastbin publication under explicit snapshot and lifetime assumptions. It also explains why the measured shift frequencies alone cannot establish the improvement over stock glibc.
 
 **The verified protection covers the last entry in each list.** Its link contains `NULL`, so reading it reveals no address-derived mask. As long as the tcache count or incoming fastbin marker remains intact, overwriting that word alone cannot change the successor the allocator selects. This holds even if the attacker knows the address.
 
@@ -131,6 +133,8 @@ patch -d glibc-2.39 -p1 --fuzz=0 < glibc-2.39-enhanced-safe-linking.patch
 The [tcache-only patch](benchmarks/tcache-only.patch) is a comparison build for the benchmarks. Both patches start from stock glibc. Apply only the root patch for the combined implementation.
 
 ## Reproduce the results
+
+Run `security/verify.sh` from the repository root to check the Coq proofs, Z3 properties and recorded shift statistics. The [verification instructions](security/README.md#12-verification-record-and-reproduction) list the dependencies and optional C and GDB checks.
 
 To verify the published measurements without compiling glibc, run the following commands from the repository root with Python 3.10 or later.
 
