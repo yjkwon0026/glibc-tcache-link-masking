@@ -82,6 +82,9 @@ class TestMeasure(unittest.TestCase):
                     self.assertEqual(float(row[col]), pct)
         self.summary.write_text(summary)
         report = run_cli('report', self.summary)
+        self.assertIn('# glibc 2.39 allocation and deallocation times', report)
+        self.assertIn('| Arena limit | Setting | Comparison |', report)
+        self.assertIn('| Caller offset (B) | Workload | Threads | Median [95% CI] |', report)
         self.assertIn('80/80', report)
         self.assertIn('0/80', report)
         self.assertIn('**+7.000', report)
@@ -109,7 +112,7 @@ class TestMeasure(unittest.TestCase):
         self.summary.write_text(run_cli('summarize', self.raw, other))
         report = run_cli('report', self.summary)
         for arena in ('0', '1'):
-            self.assertIn(f'| {arena} | 전체 | candidate/base | 2/2 | 0/2 |', report)
+            self.assertIn(f'| {arena} | Overall | candidate/base | 2/2 | 0/2 |', report)
         other.write_text(self.collect(*args, '--blocks', 5))
         with self.assertRaisesRegex(ValueError, 'incompatible'):
             run_cli('summarize', self.raw, other)

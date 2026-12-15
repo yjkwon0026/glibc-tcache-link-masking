@@ -10,7 +10,7 @@ For links with a successor, the patch varies the shift by thread cache or arena.
 
 ## Follow-up evaluation
 
-The [full report in Korean](results/evaluation/README.md) compares stock glibc 2.39 with terminal handling alone, variable shifts alone and the combined patch. The patch was unchanged between the [original benchmark](#performance-against-stock-glibc-239) and this experiment. The follow-up added two controls and changed the randomized run order. We report the two experiments separately.
+The [full evaluation report](results/evaluation/README.md) compares stock glibc 2.39 with terminal handling alone, variable shifts alone and the combined patch. The patch was unchanged between the [original benchmark](#performance-against-stock-glibc-239) and this experiment. The follow-up added two controls and changed the randomized run order. We report the two experiments separately.
 
 **Terminal links.** Across [8,192 fresh stock processes](results/evaluation/dispersion.json), the page number of the first live 64-byte allocation, taken modulo 256, had an estimated Shannon entropy of 7.977 bits. Given that a link is terminal, the stock word determines this page class. Storing zero reveals no information about the class. Holding the sampled distribution fixed, the estimated gain in conditional min-entropy was 7.445 bits (one-sided 95% lower bound of 7.096 bits under independent, identically distributed sampling).
 

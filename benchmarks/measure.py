@@ -276,11 +276,12 @@ def passing(values, limit):
 
 
 def totals(records, pairs):
-    print('| arena | 조건 | 비교 | 6% 이하 | 5% 이하 | 최대 | 95% 상한도 6% 이하 | 95% 상한도 5% 이하 | 구간 전체가 양수 |')
+    print('| Arena limit | Setting | Comparison | Medians ≤ 6% | Medians ≤ 5% | Maximum | '
+          '95% upper limits ≤ 6% | 95% upper limits ≤ 5% | CIs entirely above zero |')
     print('|---|---|---|---:|---:|---:|---:|---:|---:|')
     for arena in sorted({key[0] for key in records}):
-        for panel in (*PANELS, '전체'):
-            groups = [v for k, v in records.items() if k[0] == arena and panel in ('전체', k[1])]
+        for panel in (*PANELS, 'Overall'):
+            groups = [v for k, v in records.items() if k[0] == arena and panel in ('Overall', k[1])]
             if not groups:
                 continue
             for pair in pairs:
@@ -292,16 +293,18 @@ def totals(records, pairs):
 
 def report(path):
     records, pairs = checked_summary(path)
-    print('# glibc 2.39 할당·해제 시간 비교\n')
-    print('default는 기존 설정이고 fastbin은 tcache를 끈 설정이다. 혼합 부하는 fastbin 범위 밖의 크기도 포함한다. '
-          'arena 열의 0은 기본값이며 1은 arena 하나를 공유한 실험이다.\n')
-    print('블록별 시간비 변화율의 중앙값과 95% 백분위 부트스트랩 구간을 %로 표시했다. '
-          '양수는 시간이 늘어난 경우다. **굵은 값**은 반올림 전 중앙값이 6%를 넘었다. '
-          '비교마다 구간을 따로 계산했다.\n')
+    print('# glibc 2.39 allocation and deallocation times\n')
+    print('The `default` setting uses the standard allocator configuration. The `fastbin` setting '
+          'disables tcache. The `mixed` workload includes requests outside the fastbin size range. '
+          'An arena limit of 0 uses the default limit. A limit of 1 makes all threads share one arena.\n')
+    print('Each detailed row shows the median percentage change in elapsed time across paired blocks '
+          'and its 95% percentile bootstrap confidence interval (CI). Positive values mean the first '
+          'build took longer than the second. **Bold medians** exceed 6% before rounding. '
+          'Each comparison has its own confidence interval.\n')
     totals(records, pairs)
     for pair in pairs:
         print(f'\n## {pair[0]} / {pair[1]}\n')
-        print('| arena | 조건 | 회차 | 이동 바이트 | 부하 | 스레드 | 중앙값 [95% 구간] |')
+        print('| Arena limit | Setting | Round | Caller offset (B) | Workload | Threads | Median [95% CI] |')
         print('|---|---|---:|---:|---|---:|---:|')
         for key, group in records.items():
             d, lo, hi = group[pair]

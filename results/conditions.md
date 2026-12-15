@@ -1,10 +1,10 @@
-# glibc 2.39 할당·해제 시간 비교
+# glibc 2.39 allocation and deallocation times
 
-default는 기존 설정이고 fastbin은 tcache를 끈 설정이다. 혼합 부하는 fastbin 범위 밖의 크기도 포함한다. arena 열의 0은 기본값이며 1은 arena 하나를 공유한 실험이다.
+The `default` setting uses the standard allocator configuration. The `fastbin` setting disables tcache. The `mixed` workload includes requests outside the fastbin size range. An arena limit of 0 uses the default limit. A limit of 1 makes all threads share one arena.
 
-블록별 시간비 변화율의 중앙값과 95% 백분위 부트스트랩 구간을 %로 표시했다. 양수는 시간이 늘어난 경우다. **굵은 값**은 반올림 전 중앙값이 6%를 넘었다. 비교마다 구간을 따로 계산했다.
+Each detailed row shows the median percentage change in elapsed time across paired blocks and its 95% percentile bootstrap confidence interval (CI). Positive values mean the first build took longer than the second. **Bold medians** exceed 6% before rounding. Each comparison has its own confidence interval.
 
-| arena | 조건 | 비교 | 6% 이하 | 5% 이하 | 최대 | 95% 상한도 6% 이하 | 95% 상한도 5% 이하 | 구간 전체가 양수 |
+| Arena limit | Setting | Comparison | Medians ≤ 6% | Medians ≤ 5% | Maximum | 95% upper limits ≤ 6% | 95% upper limits ≤ 5% | CIs entirely above zero |
 |---|---|---|---:|---:|---:|---:|---:|---:|
 | 0 | default | reset/base | 40/40 | 38/40 | +5.731% | 38/40 | 36/40 | 38/40 |
 | 0 | default | combined/base | 38/40 | 34/40 | +6.084% | 34/40 | 27/40 | 40/40 |
@@ -12,13 +12,13 @@ default는 기존 설정이고 fastbin은 tcache를 끈 설정이다. 혼합 부
 | 0 | fastbin | reset/base | 40/40 | 40/40 | +2.876% | 40/40 | 40/40 | 21/40 |
 | 0 | fastbin | combined/base | 40/40 | 36/40 | +5.735% | 39/40 | 35/40 | 32/40 |
 | 0 | fastbin | combined/reset | 40/40 | 40/40 | +3.836% | 40/40 | 40/40 | 32/40 |
-| 0 | 전체 | reset/base | 80/80 | 78/80 | +5.731% | 78/80 | 76/80 | 59/80 |
-| 0 | 전체 | combined/base | 78/80 | 70/80 | +6.084% | 73/80 | 62/80 | 72/80 |
-| 0 | 전체 | combined/reset | 80/80 | 80/80 | +4.236% | 80/80 | 79/80 | 58/80 |
+| 0 | Overall | reset/base | 80/80 | 78/80 | +5.731% | 78/80 | 76/80 | 59/80 |
+| 0 | Overall | combined/base | 78/80 | 70/80 | +6.084% | 73/80 | 62/80 | 72/80 |
+| 0 | Overall | combined/reset | 80/80 | 80/80 | +4.236% | 80/80 | 79/80 | 58/80 |
 
 ## reset / base
 
-| arena | 조건 | 회차 | 이동 바이트 | 부하 | 스레드 | 중앙값 [95% 구간] |
+| Arena limit | Setting | Round | Caller offset (B) | Workload | Threads | Median [95% CI] |
 |---|---|---:|---:|---|---:|---:|
 | 0 | default | 1 | 0 | one | 1 | +4.042 [+3.402, +4.286] |
 | 0 | default | 1 | 0 | one | 4 | +1.500 [+1.324, +1.761] |
@@ -103,7 +103,7 @@ default는 기존 설정이고 fastbin은 tcache를 끈 설정이다. 혼합 부
 
 ## combined / base
 
-| arena | 조건 | 회차 | 이동 바이트 | 부하 | 스레드 | 중앙값 [95% 구간] |
+| Arena limit | Setting | Round | Caller offset (B) | Workload | Threads | Median [95% CI] |
 |---|---|---:|---:|---|---:|---:|
 | 0 | default | 1 | 0 | one | 1 | +4.248 [+4.048, +4.756] |
 | 0 | default | 1 | 0 | one | 4 | +1.804 [+1.568, +2.182] |
@@ -188,7 +188,7 @@ default는 기존 설정이고 fastbin은 tcache를 끈 설정이다. 혼합 부
 
 ## combined / reset
 
-| arena | 조건 | 회차 | 이동 바이트 | 부하 | 스레드 | 중앙값 [95% 구간] |
+| Arena limit | Setting | Round | Caller offset (B) | Workload | Threads | Median [95% CI] |
 |---|---|---:|---:|---|---:|---:|
 | 0 | default | 1 | 0 | one | 1 | +0.267 [-0.110, +0.653] |
 | 0 | default | 1 | 0 | one | 4 | +0.233 [+0.120, +0.357] |
