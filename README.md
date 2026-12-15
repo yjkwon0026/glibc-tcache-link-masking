@@ -4,7 +4,7 @@ This [patch](glibc-2.39-enhanced-safe-linking.patch) changes how glibc 2.39 stor
 
 **The strongest result concerns the last link in a list.** Reading a known, unmodified terminal link reveals no position mask. In the [list model](#established-security-guarantees), changing only terminal words leaves the sequence of selected chunks unchanged. The [threat model](#threat-model) permits other changes that the proof does not cover.
 
-For links with a successor, the patch varies the shift by thread cache or arena. It cannot guarantee that every observer faces multiple possible addresses. The [follow-up evaluation](#follow-up-evaluation) found a benefit in two finite models. For real glibc workloads, the effect on average address guessing success and the probability of an invalid allocation relative to stock [remains open](#open-security-objectives-and-limitations).
+For links with a successor, the patch varies the shift by thread cache or arena. **The synthetic results do not establish a net security improvement over stock.** In one [finite model](#follow-up-evaluation), the page containing the link became harder to guess while its successor became easier to guess. The effect on real workloads and the probability of an invalid allocation [remain open](#open-security-objectives-and-limitations).
 
 [Security proofs](security/README.md) · [PDF](security/proofs.pdf) · [Apply the patch](#apply-the-patch) · [Reproduce the results](#reproduce-the-results)
 
@@ -14,7 +14,9 @@ The [full evaluation report](results/evaluation/README.md) compares stock glibc 
 
 **Terminal links.** Across [8,192 fresh stock processes](results/evaluation/dispersion.json), the page number of the first live 64-byte allocation, taken modulo 256, had an estimated Shannon entropy of 7.977 bits. Given that a link is terminal, the stock word determines this page class. Storing zero reveals no information about the class. Holding the sampled distribution fixed, the estimated gain in conditional min-entropy was 7.445 bits (one-sided 95% lower bound of 7.096 bits under independent, identically distributed sampling).
 
-**Nonterminal links.** In [two synthetic models](results/evaluation/information.csv) using the measured BMI tcache shift frequencies, variable shifts increased conditional min-entropy for a 256-page classification task by 1.310 bits with an independent successor and 0.577 bits with a successor tied to the page. Keeping the shift secret accounted for zero and 0.577 bits of those gains, respectively. These figures depend on the assumed joint distributions. They do not estimate real-world address recovery or invalid allocation rates.
+**Nonterminal links.** The [revised analysis](results/evaluation/README.md#nonterminal-links-and-the-choice-of-target) scores the page and successor separately. With the original 128-launch BMI tcache pilot weights, the independent model gave **+1.310 bits** of conditional min-entropy for the page but **−3.268 bits** for the successor. Optimal successor guessing rose from **6.25% to 60.21%**. Using the separate 1,024-launch validation weights gave **57.13%**. These probabilities apply only to the synthetic inputs.
+
+The page label varies in just eight bits. Shifts of 20–27 discard all eight bits, and disclosing the shift leaves the independent model's page result unchanged. The earlier **+0.577 bits** in the coupled model also depended on the layout. Making the successor move by the same amount as the field reduced that difference to **+0.116 bits** under the same pilot weights. Neither result measures exploitation success.
 
 **Allocator timings.** The [five-build follow-up](results/evaluation/conditions.md) ran 12,400 trials. **79 of 80 medians met the 6% target**, compared with 78 of 80 in the original experiment. Each row summarizes 20 configurations over two rounds. Percentages compare the combined BMI build with stock.
 
@@ -23,11 +25,22 @@ The [full evaluation report](results/evaluation/README.md) compares stock glibc 
 | Default | +3.673% | +6.239% | 39/40 | 37/40 |
 | Tcache disabled | +1.533% | +5.651% | 40/40 | 39/40 |
 
-The only median above 6% was four-thread `burst` at caller offset 16 with default settings. Round 1 measured +6.239% [3.807%, 7.988%] and round 2 measured +5.160% [1.667%, 5.594%]. The [paired comparisons](results/evaluation/factorial.csv) include differences in [generated code and layout](results/evaluation/assembly.csv) across builds.
+Four individual 95% intervals extended above 6%. Only the first median exceeded the target. The same `burst` configuration measured +5.160% [+1.667%, +5.594%] in round 2.
 
-**Application timings.** Across 2,232 runs of `gzip`, `sed` and GNU `make -n` on fixed inputs, all output hashes matched stock. The combined build's 12 median changes ranged from −1.901% to +1.959% across the [P-core](results/evaluation/app-2-summary.csv) and [E-core](results/evaluation/app-14-summary.csv) on the same i5-13600K. Eight individual 95% intervals included zero. With tcache disabled, `sed` took longer on both cores, by 0.759% and 0.361%, respectively.
+| Setting | Workload | Threads | Offset (B) | Round | Median [95% CI], % |
+|---|---|---:|---:|---:|---:|
+| Default | `burst` | 4 | 16 | 1 | **+6.239** [+3.807, +7.988] |
+| Default | `overflow` | 1 | 16 | 1 | +5.614 [+5.033, +6.204] |
+| Default | `overflow` | 1 | 16 | 2 | +5.731 [+5.521, +6.066] |
+| Tcache disabled | `mixed` | 1 | 16 | 2 | +5.651 [+5.043, +6.535] |
 
-**Implementation checks.** The [compiled C fixtures](tests/test_fixture.py) matched the model for 574,464 synthetic stores. All 24 combinations of compiler version, implementation and assembly dialect passed on both the [P-core](results/evaluation/compiler-2.log) and the [E-core](results/evaluation/compiler-14.log). The [instruction checks](tests/compiler_matrix.md) cover six scalar results in isolated wrappers. A proof for all of compiled glibc remains open.
+With tcache disabled, the [terminal-only build](results/evaluation/conditions.md#terminal--base) reached +9.662% relative to stock. Of the 40 intervals for the combined build versus terminal handling alone, 30 lay entirely below zero, two lay above zero and eight included zero. The [isolated mixed-depth fastbin test](results/evaluation/fastbin-summary.csv) also gave a negative paired difference (−0.303 ns per pair). [Compiler output and layout](results/evaluation/README.md#how-the-two-changes-interact) differed across builds, so these reversals cannot establish a speedup from the shift operation.
+
+**Application timings.** All output hashes matched stock across 2,232 runs of `gzip`, `sed` and GNU `make -n` on two cores of one i5-13600K. Across 12 configurations, medians relative to stock ranged from **−1.901% to +1.959% for BMI** and **−0.246% to +0.784% for generic C**. The [per-program intervals](results/evaluation/README.md#5-application-benchmarks) included zero in 8/12 BMI and 10/12 generic C cases. These elapsed times include startup and I/O.
+
+A [separate stock-only profile](results/evaluation/app-share.md) found no allocator CPU samples for `gzip` on these inputs. The allocator accounted for 3.83–8.01% of CPU samples for `sed` and 17.81–22.62% for `make -n` across both settings and cores. Of the eight BMI intervals that included zero, three came from `gzip`. These samples cannot attribute the original changes in elapsed time to the allocator.
+
+**Implementation checks.** The [compiled C fixtures](tests/test_fixture.py) matched the model for 583,168 synthetic stores. All 24 combinations of compiler version, implementation and assembly dialect passed on both the [P-core](results/evaluation/compiler-2.log) and the [E-core](results/evaluation/compiler-14.log). The [instruction checks](tests/compiler_matrix.md) cover six scalar results in isolated wrappers. A proof for all of compiled glibc remains open.
 
 ## Threat model
 
@@ -144,13 +157,13 @@ Uniformity after every record implies marginal uniformity by averaging over reco
 - [Initial validation](security/README.md#11a-do-the-recorded-shifts-look-uniform) rejected exact uniformity for the five-thread tcache mixture in both builds. The fastbin tests in this study were inconclusive.
 - The [tcache follow-up](security/README.md#11b-does-aslr-make-the-tcache-shift-uniform) separated the main thread from four workers and did not retest fastbins. The tests rejected uniformity for the pooled workers in both builds and both guard settings (adjusted p-value bounds below 0.000001). The [most frequent worker shift](security/role-counts.csv) accounted for 593 of 4,096 observations (14.48%) in the generic C build with a 64 KiB guard. A uniform distribution assigns 6.25% to each fixed shift. Main-thread tests were inconclusive.
 
-The [empirical total variation distance between main-thread and worker distributions](results/observations.md#comparing-thread-roles) ranged from 8.89% to 10.47% across the four configurations. The histograms distinguish thread roles but contain no record of individual link observations. They cannot measure the posterior distribution after such a read.
+The [empirical total variation distance between main-thread and worker distributions](results/observations.md#comparing-thread-roles) ranged from 8.89% to 10.47% across the four configurations. These distances are descriptive. Sampling variation alone can produce a positive distance even when the underlying distributions are identical. The histograms contain no individual link observations and cannot measure the posterior distribution after a read.
 
 The [benefit of withholding a shift](security/README.md#8b-strict-improvement-without-uniformity) compares the same patch with and without disclosure. It does not measure improvement over stock glibc.
 
 ## Performance against stock glibc 2.39
 
-The **original three-build benchmark** set a 6% overhead target for tcache and fastbins together. The 5% column retains the earlier tcache-only reference point. The tables in this section compare the [BMI-enabled build](#apply-the-patch) (`combined`) with stock glibc (`base`). The generic C build (`plaincombined`) was timed separately in the [follow-up application tests](#follow-up-evaluation).
+The **original three-build benchmark** set a 6% overhead target for tcache and fastbins together. The 5% column retains the earlier tcache-only reference point. The tables in this section compare the [BMI-enabled build](#apply-the-patch) (`combined`) with stock glibc (`base`). Neither the original nor the five-build follow-up allocator microbenchmark included the generic C build (`plaincombined`). Its [application timings](results/evaluation/README.md#5-application-benchmarks) do not supply the missing allocator measurements.
 
 **38 of 40 configurations had medians at or below 6% in both rounds.** With default settings, 18 of 20 met this criterion. With tcache disabled, all 20 did. The table counts each round separately, giving 80 medians from 40 configurations.
 
@@ -239,7 +252,7 @@ The [helper](benchmarks/enable.sh) checks CPU support and edits the file in plac
 
 ### Replay the follow-up evaluation
 
-Run `tests/replay_evaluation.sh` from the repository root to recompute the information metrics and timing summaries from the saved data and check the application manifests. To repeat the full experiment in a fresh private directory, use `benchmarks/evaluate.sh glibc-2.39.tar.xz 2 4 6 8 14`. The first four CPU IDs select allocator workers. The first and last select the two cores for compiler checks and application runs. See the [recorded environment](results/evaluation/environment.log) and [compiler requirements](tests/compiler_matrix.md). The coverage runner uses CPython 3.14.
+Run `tests/replay_evaluation.sh` from the repository root to recompute the information metrics and timing summaries from the saved data and check the application manifests. To repeat the main experiment in a fresh private directory, use `benchmarks/evaluate.sh glibc-2.39.tar.xz 2 4 6 8 14`. The first four CPU IDs select allocator workers. The first and last select the two cores for compiler checks and application runs. See the [recorded environment](results/evaluation/environment.log) and [compiler requirements](tests/compiler_matrix.md). The coverage runner uses CPython 3.14. The [supplementary profiling instructions](results/evaluation/app-share.md#reproduce) cover a separate run with Callgrind and a native CPU sampler.
 
 ### Check the published data
 

@@ -1,4 +1,4 @@
-"""Line coverage for the five new Python modules using CPython 3.14 monitoring."""
+"""Line coverage for the evaluation modules using CPython 3.14 monitoring."""
 from pathlib import Path
 import sys
 import trace
@@ -7,7 +7,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 MODULES = ('security/information.py', 'security/dispersion.py', 'benchmarks/applications.py',
-           'benchmarks/factorial.py', 'tests/compiler_check.py')
+           'benchmarks/app_share.py', 'benchmarks/factorial.py', 'tests/compiler_check.py')
 
 
 def run():

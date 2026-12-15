@@ -11,6 +11,11 @@ python3 -B benchmarks/factorial.py "$d/allocator.csv" | cmp - "$d/factorial.csv"
 for band in tcache refill fastbin; do
   benchmarks/isolated_controls.sh summarize "$band" "$d/$band-raw.csv" | cmp - "$d/$band-summary.csv"
 done
+# The supplementary profile runs separately from the timed benchmark.
+if [[ $# == 0 || -e "$d/app-share-raw.csv" || -e "$d/app-share.csv" ]]; then
+  python3 -B benchmarks/app_share.py --replay "$d/app-share-raw.csv" | cmp - "$d/app-share.csv"
+  echo "PASS stock application profiles"
+fi
 for meta in "$d"/app-*.json; do
   python3 -B benchmarks/applications.py summarize "${meta%.json}.csv" | cmp - "${meta%.json}-summary.csv"
 done
