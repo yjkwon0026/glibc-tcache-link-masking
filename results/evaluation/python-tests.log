@@ -1,0 +1,10 @@
+....................................................
+----------------------------------------------------------------------
+Ran 52 tests in 7.628s
+
+OK
+security/information.py 77/85 90.6%
+security/dispersion.py 46/55 83.6%
+benchmarks/applications.py 151/157 96.2%
+benchmarks/factorial.py 32/39 82.1%
+tests/compiler_check.py 78/90 86.7%

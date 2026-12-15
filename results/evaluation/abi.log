@@ -1,0 +1,8 @@
+base
+malloc_state size=2200, fastbinsY offset=16, malloc_chunk=48, tcache=640
+reset
+malloc_state size=2200, fastbinsY offset=16, malloc_chunk=48, tcache=648
+plaincombined
+malloc_state size=2200, fastbinsY offset=16, malloc_chunk=48, tcache=648
+combined
+malloc_state size=2200, fastbinsY offset=16, malloc_chunk=48, tcache=648

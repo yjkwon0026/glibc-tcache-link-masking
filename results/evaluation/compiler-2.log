@@ -1,0 +1,40 @@
+plaincombined.c: OK
+combined.c: OK
+Z3 version 4.13.3 - 64 bit
+GNU objdump (GNU Binutils for Ubuntu) 2.46
+....
+----------------------------------------------------------------------
+Ran 4 tests in 0.017s
+
+OK
+PASS extracted helper coverage gate and baseline tests
+gcc-12 (Ubuntu 12.5.0-9ubuntu1.1) 12.5.0
+PASS compiler=gcc-12 variant=plaincombined dialect=att shrx=0 blsi=0 z3=6 tests=6
+PASS compiler=gcc-12 variant=plaincombined dialect=intel shrx=0 blsi=0 z3=6 tests=6
+PASS compiler=gcc-12 variant=combined dialect=att shrx=1 blsi=1 z3=6 tests=6
+PASS compiler=gcc-12 variant=combined dialect=intel shrx=1 blsi=1 z3=6 tests=6
+gcc-13 (Ubuntu 13.4.0-10ubuntu1.1) 13.4.0
+PASS compiler=gcc-13 variant=plaincombined dialect=att shrx=0 blsi=0 z3=6 tests=6
+PASS compiler=gcc-13 variant=plaincombined dialect=intel shrx=0 blsi=0 z3=6 tests=6
+PASS compiler=gcc-13 variant=combined dialect=att shrx=1 blsi=1 z3=6 tests=6
+PASS compiler=gcc-13 variant=combined dialect=intel shrx=1 blsi=1 z3=6 tests=6
+gcc-15 (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+PASS compiler=gcc-15 variant=plaincombined dialect=att shrx=0 blsi=0 z3=6 tests=6
+PASS compiler=gcc-15 variant=plaincombined dialect=intel shrx=0 blsi=0 z3=6 tests=6
+PASS compiler=gcc-15 variant=combined dialect=att shrx=1 blsi=1 z3=6 tests=6
+PASS compiler=gcc-15 variant=combined dialect=intel shrx=1 blsi=1 z3=6 tests=6
+Ubuntu clang version 18.1.8 (20ubuntu8)
+PASS compiler=clang-18 variant=plaincombined dialect=att shrx=0 blsi=0 z3=6 tests=6
+PASS compiler=clang-18 variant=plaincombined dialect=intel shrx=0 blsi=0 z3=6 tests=6
+PASS compiler=clang-18 variant=combined dialect=att shrx=1 blsi=1 z3=6 tests=6
+PASS compiler=clang-18 variant=combined dialect=intel shrx=1 blsi=1 z3=6 tests=6
+Ubuntu clang version 21.1.8 (6ubuntu1)
+PASS compiler=clang-21 variant=plaincombined dialect=att shrx=0 blsi=0 z3=6 tests=6
+PASS compiler=clang-21 variant=plaincombined dialect=intel shrx=0 blsi=0 z3=6 tests=6
+PASS compiler=clang-21 variant=combined dialect=att shrx=1 blsi=1 z3=6 tests=6
+PASS compiler=clang-21 variant=combined dialect=intel shrx=1 blsi=1 z3=6 tests=6
+Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80)
+PASS compiler=clang-22 variant=plaincombined dialect=att shrx=0 blsi=0 z3=6 tests=6
+PASS compiler=clang-22 variant=plaincombined dialect=intel shrx=0 blsi=0 z3=6 tests=6
+PASS compiler=clang-22 variant=combined dialect=att shrx=1 blsi=1 z3=6 tests=6
+PASS compiler=clang-22 variant=combined dialect=intel shrx=1 blsi=1 z3=6 tests=6

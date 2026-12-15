@@ -1,0 +1,30 @@
+built base
+PASS base depth=0 x10
+PASS base depth=1 x10
+PASS base depth=7 x10
+PASS base depth=8 x10
+built reset
+PASS reset depth=0 x10
+PASS reset depth=1 x10
+PASS reset depth=7 x10
+PASS reset depth=8 x10
+built terminal
+PASS terminal depth=0 x10
+PASS terminal depth=1 x10
+PASS terminal depth=7 x10
+PASS terminal depth=8 x10
+built variable
+PASS variable depth=0 x10
+PASS variable depth=1 x10
+PASS variable depth=7 x10
+PASS variable depth=8 x10
+built plaincombined
+PASS plaincombined depth=0 x10
+PASS plaincombined depth=1 x10
+PASS plaincombined depth=7 x10
+PASS plaincombined depth=8 x10
+built combined
+PASS combined depth=0 x10
+PASS combined depth=1 x10
+PASS combined depth=7 x10
+PASS combined depth=8 x10

@@ -1,0 +1,129 @@
+glibc-2.39-enhanced-safe-linking.patch: OK
+PASS Coq kernel, 57 assumption checks and regression examples
+PASS Z3, 12 feasible premises and 12 proved properties
+....
+----------------------------------------------------------------------
+Ran 4 tests in 0.016s
+
+OK
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 0.023s
+
+OK
+| Build | Group | Samples | Distinct | Peak | H(S) | H∞(S) |
+|---|---|---:|---:|---:|---:|---:|
+| `plaincombined` | tcache | 640 | 16 | 63/640 | 3.977 | 3.345 |
+| `plaincombined` | main | 128 | 16 | 14/128 | 3.872 | 3.193 |
+| `plaincombined` | worker | 128 | 16 | 14/128 | 3.877 | 3.193 |
+| `combined` | tcache | 640 | 16 | 58/640 | 3.982 | 3.464 |
+| `combined` | main | 128 | 16 | 16/128 | 3.853 | 3.000 |
+| `combined` | worker | 128 | 16 | 18/128 | 3.777 | 2.830 |
+
+| Build | tcache NULL checks | fastbin NULL checks |
+|---|---:|---:|
+| `plaincombined` | 640 | 1536 |
+| `combined` | 640 | 1536 |
+| Build | Group | Peak | U(1) | U(2) | U(4) | U(8) | H∞ floor |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `plaincombined` | tcache | 527/5120 | 0.1395 | 0.2216 | 0.3520 | 0.5945 | 2.841 |
+| `plaincombined` | main | 77/1024 | 0.1076 | 0.1924 | 0.3486 | 0.6144 | 3.216 |
+| `plaincombined` | worker | 75/1024 | 0.1053 | 0.1871 | 0.3384 | 0.6078 | 3.247 |
+| `combined` | tcache | 519/5120 | 0.1377 | 0.2233 | 0.3541 | 0.5972 | 2.860 |
+| `combined` | main | 82/1024 | 0.1133 | 0.2010 | 0.3587 | 0.6125 | 3.141 |
+| `combined` | worker | 82/1024 | 0.1133 | 0.1978 | 0.3455 | 0.5991 | 3.141 |
+
+| Build | Group | Adjusted p-value upper bound |
+|---|---|---:|
+| `plaincombined` | tcache | 0.000541 |
+| `plaincombined` | main | 1.000000 |
+| `plaincombined` | worker | 1.000000 |
+| `combined` | tcache | 0.001271 |
+| `combined` | main | 1.000000 |
+| `combined` | worker | 1.000000 |
+base.c: OK
+patching file plaincombined.c (read from base.c)
+plaincombined.c: OK
+combined.c: OK
+Testing plaincombined
+PASS 256 byte values, 16 shifts, 8448 removal cases
+File 'tests/unit.c'
+Lines executed:100.00% of 38
+Branches executed:100.00% of 58
+Taken at least once:75.86% of 58
+Calls executed:28.57% of 14
+Creating 'unit.c.gcov'
+
+File 'helpers.h'
+Lines executed:96.67% of 30
+Branches executed:90.00% of 20
+Taken at least once:65.00% of 20
+Calls executed:0.00% of 2
+Creating 'helpers.h.gcov'
+
+Lines executed:98.53% of 68
+PASS 16 shifts x 10 bins x 65 entries, 6 terminal words
+File 'tests/links.c'
+Lines executed:100.00% of 27
+Branches executed:100.00% of 40
+Taken at least once:77.50% of 40
+Calls executed:11.11% of 9
+Creating 'links.c.gcov'
+
+File 'links.h'
+Lines executed:100.00% of 12
+Branches executed:100.00% of 6
+Taken at least once:66.67% of 6
+No calls
+Creating 'links.h.gcov'
+
+Lines executed:100.00% of 39
+links.h.gcov 9/9
+helpers.h.gcov 23/24
+PASS 16 shifts, 64 bins, all counts through 65535
+PASS 65536 counts, six 64-bit patterns, both link selections
+PASS refill 16 shifts, counts 0..65534
+PASS 16 shifts, 64 bins, all counts through 65535
+PASS 65536 counts, six 64-bit patterns, both link selections
+PASS refill 16 shifts, counts 0..65534
+Testing combined
+PASS 256 byte values, 16 shifts, 8448 removal cases
+File 'tests/unit.c'
+Lines executed:100.00% of 38
+Branches executed:100.00% of 58
+Taken at least once:75.86% of 58
+Calls executed:28.57% of 14
+Creating 'unit.c.gcov'
+
+File 'helpers.h'
+Lines executed:92.50% of 40
+Branches executed:90.91% of 22
+Taken at least once:63.64% of 22
+Calls executed:0.00% of 2
+Creating 'helpers.h.gcov'
+
+Lines executed:96.15% of 78
+PASS 16 shifts x 10 bins x 65 entries, 6 terminal words
+File 'tests/links.c'
+Lines executed:100.00% of 27
+Branches executed:100.00% of 40
+Taken at least once:77.50% of 40
+Calls executed:11.11% of 9
+Creating 'links.c.gcov'
+
+File 'links.h'
+Lines executed:100.00% of 14
+Branches executed:100.00% of 6
+Taken at least once:66.67% of 6
+No calls
+Creating 'links.h.gcov'
+
+Lines executed:100.00% of 41
+links.h.gcov 9/9
+helpers.h.gcov 29/32
+PASS 16 shifts, 64 bins, all counts through 65535
+PASS 65536 counts, six 64-bit patterns, both link selections
+PASS refill 16 shifts, counts 0..65534
+PASS 16 shifts, 64 bins, all counts through 65535
+PASS 65536 counts, six 64-bit patterns, both link selections
+PASS refill 16 shifts, counts 0..65534

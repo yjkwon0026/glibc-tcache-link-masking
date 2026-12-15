@@ -1,0 +1,82 @@
+Testing plaincombined
+PASS 256 byte values, 16 shifts, 8448 removal cases
+File 'tests/unit.c'
+Lines executed:100.00% of 38
+Branches executed:100.00% of 58
+Taken at least once:75.86% of 58
+Calls executed:28.57% of 14
+Creating 'unit.c.gcov'
+
+File 'helpers.h'
+Lines executed:96.67% of 30
+Branches executed:90.00% of 20
+Taken at least once:65.00% of 20
+Calls executed:0.00% of 2
+Creating 'helpers.h.gcov'
+
+Lines executed:98.53% of 68
+PASS 16 shifts x 10 bins x 65 entries, 6 terminal words
+File 'tests/links.c'
+Lines executed:100.00% of 27
+Branches executed:100.00% of 40
+Taken at least once:77.50% of 40
+Calls executed:11.11% of 9
+Creating 'links.c.gcov'
+
+File 'links.h'
+Lines executed:100.00% of 12
+Branches executed:100.00% of 6
+Taken at least once:66.67% of 6
+No calls
+Creating 'links.h.gcov'
+
+Lines executed:100.00% of 39
+links.h.gcov 9/9
+helpers.h.gcov 23/24
+PASS 16 shifts, 64 bins, all counts through 65535
+PASS 65536 counts, six 64-bit patterns, both link selections
+PASS refill 16 shifts, counts 0..65534
+PASS 16 shifts, 64 bins, all counts through 65535
+PASS 65536 counts, six 64-bit patterns, both link selections
+PASS refill 16 shifts, counts 0..65534
+Testing combined
+PASS 256 byte values, 16 shifts, 8448 removal cases
+File 'tests/unit.c'
+Lines executed:100.00% of 38
+Branches executed:100.00% of 58
+Taken at least once:75.86% of 58
+Calls executed:28.57% of 14
+Creating 'unit.c.gcov'
+
+File 'helpers.h'
+Lines executed:92.50% of 40
+Branches executed:90.91% of 22
+Taken at least once:63.64% of 22
+Calls executed:0.00% of 2
+Creating 'helpers.h.gcov'
+
+Lines executed:96.15% of 78
+PASS 16 shifts x 10 bins x 65 entries, 6 terminal words
+File 'tests/links.c'
+Lines executed:100.00% of 27
+Branches executed:100.00% of 40
+Taken at least once:77.50% of 40
+Calls executed:11.11% of 9
+Creating 'links.c.gcov'
+
+File 'links.h'
+Lines executed:100.00% of 14
+Branches executed:100.00% of 6
+Taken at least once:66.67% of 6
+No calls
+Creating 'links.h.gcov'
+
+Lines executed:100.00% of 41
+links.h.gcov 9/9
+helpers.h.gcov 29/32
+PASS 16 shifts, 64 bins, all counts through 65535
+PASS 65536 counts, six 64-bit patterns, both link selections
+PASS refill 16 shifts, counts 0..65534
+PASS 16 shifts, 64 bins, all counts through 65535
+PASS 65536 counts, six 64-bit patterns, both link selections
+PASS refill 16 shifts, counts 0..65534
