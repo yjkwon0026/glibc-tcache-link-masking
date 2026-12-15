@@ -71,37 +71,29 @@ Four bits give a maximum shift of 27. Five bits would allow shifts up to 43. Thi
 
 ## Performance against stock glibc 2.39
 
-**78 of 80 condition medians met the 6% overhead target.** That includes 38 of 40 with default settings and all 40 with tcache disabled. The largest median was **+6.084%** for single-threaded `overflow` with default settings (95% bootstrap interval of +5.679% to +6.689%). Across all 80 conditions, 70 medians were at most 5% and 73 had a 95% interval whose upper endpoint was at most 6%.
+**78 of 80 condition medians met the 6% overhead target.** For 73 of the 80 medians, the upper endpoint of the 95% bootstrap confidence interval was also at or below 6%.
 
 The [benchmark](benchmarks/bench.c) measures wall-clock time for about four million allocation/free pairs per worker after warm-up. We calculate overhead for each pair of runs in the same randomized block before computing any summary statistics.
 
-$$
+```math
 \text{Overhead}~(\%) = \frac{T_{\text{patched}} - T_{\text{stock}}}{T_{\text{stock}}} \times 100
-$$
+```
 
-Here, $T_{\text{stock}}$ is the elapsed time for stock glibc 2.39 and $T_{\text{patched}}$ is the elapsed time for the patched build under the same conditions. The A/A comparison substitutes a second stock run for the patched run. The table reports the median, the nearest-rank 95th percentile (p95) and the maximum (p100).
+Here, $T_{\text{stock}}$ is the elapsed time for stock glibc 2.39 and $T_{\text{patched}}$ is the elapsed time for the patched build under the same conditions.
 
-- **Main benchmark (first three rows).** Performance is reported using the median overhead of 31 paired runs per condition to reduce sensitivity to transient execution-time variability. Each of two rounds contributes one median for each combination of workload, thread count, caller layout and tcache setting. The 6% target applies to these medians.
-- **Variability check (last three rows).** A separate four-thread `burst` experiment used default settings. Each row covers 124 individual pairs across two rounds and two caller layouts. Each block ran stock glibc twice, the tcache-only build once and the combined build once, in random order.
+We tested 40 combinations of workload, thread count, caller layout and tcache setting in two rounds. Each combination contributes one median per round, calculated from 31 paired runs to reduce the influence of transient timing variations.
 
-| Experiment | Build compared with stock | Sample | Median | p95 | p100 |
-|---|---|---:|---:|---:|---:|
-| All workloads, default | Combined | 40 medians | +3.578% | +5.975% | +6.084% |
-| All workloads, tcache disabled | Combined | 40 medians | +1.496% | +5.197% | +5.735% |
-| All workloads, both settings | Combined | 80 medians | +2.377% | +5.735% | +6.084% |
-| `burst`, 4 threads | Stock (A/A) | 124 pairs | +0.173% | +12.043% | +22.539% |
-| `burst`, 4 threads | Tcache patch only | 124 pairs | +4.751% | +15.796% | +50.087% |
-| `burst`, 4 threads | Combined | 124 pairs | +5.267% | +15.648% | +40.701% |
+| Configuration | Condition medians | Median | Max | ≤ 5% | ≤ 6% |
+|---|---:|---:|---:|---:|---:|
+| Default | 40 | +3.578% | +6.084% | 34/40 | 38/40 |
+| Tcache disabled | 40 | +1.496% | +5.735% | 36/40 | 40/40 |
+| Overall | 80 | +2.377% | +6.084% | 70/80 | 78/80 |
 
-### Why individual runs vary
+**Median** and **Max** give the median and maximum of the per-round results in each row. The last two columns show how many condition medians met each threshold before rounding.
 
-In the [A/A comparison](results/control-runs.csv), we ran the **same stock binary twice** in each block. The median difference was close to zero, yet p95 reached +12.043%. The combined patch had a median overhead of +5.267% on the same workload. Subtracting the two p95 values would compare different runs and would not isolate the cost of the patch.
+Both results above 6% occurred in the first round with default settings and a 16-byte caller offset. Four-thread `burst` measured +6.037% (95% bootstrap interval of +5.091% to +6.338%) and single-threaded `overflow` measured +6.084% (+5.679% to +6.689%). In the second round, the same configurations measured +5.975% and +5.891%, respectively.
 
-The benchmark times four workers from the earliest start to the latest finish. In [block 8 of a separate instrumented `burst` test](results/worker-times.csv#L502-L513), three workers running the combined patch finished in 21.13–21.40 ms. The fourth took **34.62 ms** but used only **21.86 ms of CPU time**. It spent about **12.77 ms off the CPU** and recorded 646 involuntary context switches. That one worker determined the elapsed time for the entire run.
-
-Scheduling explains only some of the variation. In [block 3 of the single-threaded `one` test](results/worker-times.csv#L215-L217), the combined build took about 2.32 ms longer than stock in both elapsed time and CPU time. The measurements do not establish why that worker needed more CPU time.
-
-[Unfiltered measurements](results/raw.csv) and individual-run percentiles are available in the [supplementary benchmark results](results/percentiles.md).
+The supplementary benchmark results include [unfiltered measurements](results/raw.csv), [percentiles for condition medians and individual runs](results/percentiles.md) and an [analysis of run-to-run variability](results/variability.md).
 
 ### Workloads and test system
 

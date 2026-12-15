@@ -62,13 +62,26 @@ class Percentiles(unittest.TestCase):
         section = readme.split('## Performance against stock glibc 2.39\n')[1].split('\n## ')[0]
         tables = [part for part in section.split('\n\n') if part.startswith('|')]
         self.assertEqual(len(tables), 1)
+        self.assertEqual(tables[0].splitlines()[0],
+                         '| Configuration | Condition medians | Median | Max | ≤ 5% | ≤ 6% |')
         rows = tables[0].splitlines()[2:]
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 3)
         default, disabled = cells['default'], cells['fastbin']
-        for row, values in zip(rows[:3], (default, disabled, default + disabled), strict=True):
-            self.assertIn(f'| {len(values)} medians | {median(values):+.3f}% | '
-                          f'{p.format_tails(values)} |', row)
+        configurations = [('Default', default), ('Tcache disabled', disabled),
+                          ('Overall', default + disabled)]
+        for row, (label, values) in zip(rows, configurations, strict=True):
+            total = len(values)
+            within_five = sum(value <= 5 for value in values)
+            within_six = sum(value <= 6 for value in values)
+            self.assertEqual(row, f'| {label} | {total} | {median(values):+.3f}% | '
+                                  f'{max(values):+.3f}% | {within_five}/{total} | '
+                                  f'{within_six}/{total} |')
 
+    def test_variability_table(self):
+        analysis = RESULTS / 'variability.md'
+        readme = (ROOT / 'README.md').read_text()
+        self.assertIn(f']({analysis.resolve().relative_to(ROOT)})', readme)
+        rows = [line for line in analysis.read_text().splitlines() if line.startswith('|')][2:]
         with (RESULTS / 'control-runs.csv').open() as stream:
             runs = {}
             for record in csv.DictReader(stream):
@@ -76,9 +89,12 @@ class Percentiles(unittest.TestCase):
                     key = record['round'], record['layout'], record['block']
                     runs.setdefault(key, {})[record['variant']] = int(record['ns'])
         self.assertEqual(len(runs), 124)
-        for row, variant in zip(rows[3:], ('control', 'reset', 'combined'), strict=True):
+        builds = [('Stock (A/A)', 'control'), ('Tcache patch only', 'reset'),
+                  ('Combined', 'combined')]
+        for row, (label, variant) in zip(rows, builds, strict=True):
             values = [100 * (r[variant] - r['base']) / r['base'] for r in runs.values()]
-            self.assertIn(f'| 124 pairs | {median(values):+.3f}% | {p.format_tails(values)} |', row)
+            self.assertEqual(row, f'| {label} | {len(values)} | {median(values):+.3f}% | '
+                                  f'{p.format_tails(values)} |')
 
     def test_reject_incomplete_or_mismatched_data(self):
         raw = RAW.read_text()
