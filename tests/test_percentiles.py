@@ -9,11 +9,18 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'benchmarks'))
+import measure
 import percentiles as p
 
 
 RESULTS = ROOT / 'results'
 RAW = RESULTS / 'raw.csv'
+
+
+def performance_tables():
+    readme = (ROOT / 'README.md').read_text()
+    section = readme.split('## Performance against stock glibc 2.39\n')[1].split('\n## ')[0]
+    return [part.splitlines() for part in section.split('\n\n') if part.startswith('|')]
 
 
 class Percentiles(unittest.TestCase):
@@ -59,12 +66,10 @@ class Percentiles(unittest.TestCase):
         self.assertEqual(supplement.read_text(), p.render(cells, blocks) + '\n')
         self.assertIn(f']({supplement.relative_to(ROOT)})', readme)
 
-        section = readme.split('## Performance against stock glibc 2.39\n')[1].split('\n## ')[0]
-        tables = [part for part in section.split('\n\n') if part.startswith('|')]
-        self.assertEqual(len(tables), 1)
-        self.assertEqual(tables[0].splitlines()[0],
-                         '| Configuration | Condition medians | Median | Max | ≤ 5% | ≤ 6% |')
-        rows = tables[0].splitlines()[2:]
+        summary, _ = performance_tables()
+        self.assertEqual(summary[0],
+                         '| Setting | Medians | Min | Median | Max | Below 0% | ≤ 5% | ≤ 6% |')
+        rows = summary[2:]
         self.assertEqual(len(rows), 3)
         default, disabled = cells['default'], cells['fastbin']
         configurations = [('Default', default), ('Tcache disabled', disabled),
@@ -73,9 +78,34 @@ class Percentiles(unittest.TestCase):
             total = len(values)
             within_five = sum(value <= 5 for value in values)
             within_six = sum(value <= 6 for value in values)
-            self.assertEqual(row, f'| {label} | {total} | {median(values):+.3f}% | '
-                                  f'{max(values):+.3f}% | {within_five}/{total} | '
+            self.assertEqual(row, f'| {label} | {total} | {min(values):+.3f}% | '
+                                  f'{median(values):+.3f}% | {max(values):+.3f}% | '
+                                  f'{sum(v < 0 for v in values)} | {within_five}/{total} | '
                                   f'{within_six}/{total} |')
+
+    def test_published_intervals(self):
+        records, _ = measure.checked_summary(RESULTS / 'summary.csv')
+        labels = {'default': 'Default', 'fastbin': 'Tcache disabled'}
+        conditions = {}
+        for (arena, panel, round_id, offset, mode, threads), comparisons in records.items():
+            self.assertEqual(arena, '0')
+            key = (labels[panel], mode, threads, offset)
+            conditions.setdefault(key, {})[round_id] = comparisons['combined', 'base']
+        self.assertEqual(len(conditions), 40)
+        self.assertTrue(all(set(pair) == {'1', '2'} for pair in conditions.values()))
+
+        def estimate(m, lo, hi):
+            return f'{m:+.3f} [{lo:+.3f}, {hi:+.3f}]'
+
+        expected = [
+            f'| {setting} | `{mode}` | {threads} | {offset} | '
+            f'{estimate(*pair["1"])} | {estimate(*pair["2"])} |'
+            for (setting, mode, threads, offset), pair in conditions.items()
+            if any(hi > 6 for _, _, hi in pair.values())
+        ]
+        self.assertEqual(len(expected), 4)
+        _, intervals = performance_tables()
+        self.assertCountEqual(intervals[2:], expected)
 
     def test_variability_table(self):
         analysis = RESULTS / 'variability.md'

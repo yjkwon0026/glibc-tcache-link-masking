@@ -21,3 +21,11 @@ The stock A/A median was close to zero, yet its p95 reached +12.043%. The combin
 The benchmark times four workers from the earliest start to the latest finish. In [block 8 of a separate instrumented `burst` test](worker-times.csv#L502-L513), three workers running the combined patch finished in 21.13–21.40 ms. The fourth took **34.62 ms** but used only **21.86 ms of CPU time**. It spent about **12.77 ms off the CPU** and recorded 646 involuntary context switches. That one worker determined the elapsed time for the entire run.
 
 Scheduling explains only some of the variation. In [block 3 of the single-threaded `one` test](worker-times.csv#L215-L217), the combined build took about 2.32 ms longer than stock in both elapsed time and CPU time. The measurements do not establish why that worker needed more CPU time.
+
+## Differences between builds
+
+The A/A comparison holds the libc binary fixed. The [main benchmark](conditions.md) also compares different binaries. With tcache disabled, the tcache-only build (`reset`) ranged from −1.437% to +2.876% relative to stock. With tcache enabled, a seven-object `burst` fits in the thread cache after warm-up. Yet for one worker at caller offset 0, the combined build took 4.236% and 3.446% longer than `reset` in the two rounds.
+
+The [disassembly](instructions.log) shows that the position of `_int_malloc` differs across binaries and that `_int_free` saves a different set of registers in stock and `reset`. The two caller offsets vary code placement in the benchmark executable. They leave placement inside each libc binary fixed. Consequently, repeated runs can give a narrow interval for a difference between builds without identifying its cause.
+
+For example, with tcache disabled, one worker running `burst` at offset 0 measured −5.327% [−7.239%, −4.157%] for `combined` against stock in round 2. The same row against `reset` measured −7.305% [−8.691%, −5.231%]. In contrast, the [isolated fastbin pairs](operations-summary.csv) cost more than stock at every tested depth. The end-to-end differences cannot be credited to the link operations alone or used to estimate a fixed correction for code layout.

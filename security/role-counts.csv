@@ -1,0 +1,65 @@
+guard,build,pooled_rank,main,workers
+default,plaincombined,1,67,482
+default,plaincombined,2,74,342
+default,plaincombined,3,69,249
+default,plaincombined,4,57,260
+default,plaincombined,5,63,248
+default,plaincombined,6,67,236
+default,plaincombined,7,59,244
+default,plaincombined,8,56,247
+default,plaincombined,9,63,238
+default,plaincombined,10,79,216
+default,plaincombined,11,69,225
+default,plaincombined,12,64,223
+default,plaincombined,13,64,223
+default,plaincombined,14,61,220
+default,plaincombined,15,48,233
+default,plaincombined,16,64,210
+default,combined,1,68,479
+default,combined,2,48,345
+default,combined,3,81,251
+default,combined,4,76,241
+default,combined,5,70,244
+default,combined,6,66,248
+default,combined,7,48,261
+default,combined,8,66,242
+default,combined,9,65,241
+default,combined,10,70,224
+default,combined,11,60,231
+default,combined,12,68,222
+default,combined,13,58,231
+default,combined,14,60,219
+default,combined,15,63,208
+default,combined,16,57,209
+64 KiB,plaincombined,1,70,593
+64 KiB,plaincombined,2,77,293
+64 KiB,plaincombined,3,67,283
+64 KiB,plaincombined,4,66,255
+64 KiB,plaincombined,5,65,248
+64 KiB,plaincombined,6,69,237
+64 KiB,plaincombined,7,67,237
+64 KiB,plaincombined,8,56,247
+64 KiB,plaincombined,9,54,248
+64 KiB,plaincombined,10,78,221
+64 KiB,plaincombined,11,53,221
+64 KiB,plaincombined,12,57,215
+64 KiB,plaincombined,13,68,200
+64 KiB,plaincombined,14,59,203
+64 KiB,plaincombined,15,59,198
+64 KiB,plaincombined,16,59,197
+64 KiB,combined,1,69,584
+64 KiB,combined,2,71,272
+64 KiB,combined,3,67,254
+64 KiB,combined,4,58,260
+64 KiB,combined,5,67,250
+64 KiB,combined,6,64,246
+64 KiB,combined,7,64,238
+64 KiB,combined,8,54,248
+64 KiB,combined,9,68,233
+64 KiB,combined,10,63,236
+64 KiB,combined,11,58,235
+64 KiB,combined,12,73,218
+64 KiB,combined,13,61,210
+64 KiB,combined,14,69,199
+64 KiB,combined,15,63,203
+64 KiB,combined,16,55,210

@@ -5,7 +5,7 @@ Formal results, statistical evidence, and limits of the combined mitigation
 
 The strongest guarantee concerns the last entry in each list. **A known, normally stored terminal word adds zero bits of information about the address, shift, and mask jointly.** Under the list invariants, changing only terminal words cannot change the sequence of selected nodes. These results hold even if the addresses and shifts are already known.
 
-For nonterminal links, hiding one shift can reduce the optimal guessing probability by a factor between one and sixteen relative to disclosing that shift in the same execution model. Both endpoints are attainable in finite decision models. If success is zero even with disclosure, the ratio is undefined and the absolute gain is zero. The actual improvement over stock glibc remains unknown.
+For nonterminal links, hiding one shift can reduce the optimal guessing probability by a factor between one and sixteen relative to disclosing that shift in the same execution model. Both endpoints are attainable in finite decision models. If success is zero even with disclosure, the ratio is undefined and the absolute gain is zero. The reduction in invalid returns relative to stock glibc remains unknown.
 
 ### What this report establishes
 
@@ -21,7 +21,7 @@ For nonterminal links, hiding one shift can reduce the optimal guessing probabil
 
 ### How to read the evidence
 
-The [combined patch](../glibc-2.39-enhanced-safe-linking.patch) is the subject of the proof. Coq checks inductive claims about explicit mathematical models. Z3 checks hand-transcribed fixed-width expressions. Tests exercise extracted C functions and private builds. Sections 1–9 give the proofs, sections 10–11 report the data and confidence calculation, and section 12 explains reproduction.
+The [combined patch](../glibc-2.39-enhanced-safe-linking.patch) is the subject of the proof. Coq checks inductive claims about explicit mathematical models. Z3 checks hand-transcribed fixed-width expressions. Tests exercise extracted C functions and private builds. Sections 1–9 give the proofs, sections 10–11B report the data and confidence calculation, and section 12 explains reproduction.
 
 **Scope.** The proof does not establish whole-program memory safety, authentication of arbitrary links, or a numerical probability of redirecting a real allocation. We distinguish a stored value from the instructions used to compute it and a selected identity from the bytes returned to an application.
 
@@ -91,6 +91,8 @@ $$
 Hold the pre-read distribution fixed. Encoding a null successor with the same shift would store $M$. Its additional information about the mask is $H(M\mid C)$, about the shift is $I(S;M\mid C)$, and about $(A,S)$ is $H(M\mid C)$ because $M$ is a deterministic function of the pair. Replacing that field by zero removes each respective contribution. The three numbers describe overlapping information and must not be added.
 
 Stock glibc uses $M_0=A\gg12$. Its shift is public and constant. At a matched pre-read distribution, the removed stock terminal contribution about the address is exactly $H(M_0\mid C)$. For example, 256 equally likely masks would represent eight bits. An already determined mask represents zero bits. The additional leakage of the new terminal value is zero in both examples.
+
+**Strict improvement over stock for one observation.** Fix the same pre-read distribution in both experiments and guess the stock mask $M_0$ after reading a known terminal word. Stock reveals $M_0$, so success is 1. With the patch the best success is $\max_m\Pr[M_0=m\mid C=c]$. The reduction is strictly positive exactly when two or more masks remain possible before the read. [Sixteen.v](Sixteen.v) checks this criterion in `terminal_mask_gain` using the two observation tables of Theorem 6. This comparison concerns the terminal field alone and requires no assumption about the shift distribution.
 
 **Boundary of the claim.** A value can be constant even when the implementation reads or computes an intermediate expression. This proof makes no assertion about timing, residual payloads, or information gained from learning that a node is terminal for the first time.
 
@@ -221,6 +223,62 @@ $$
 
 For an exactly uniform shift, $Q_j=\min(1,j/16)$. Even then, obtaining $1/16$ as an upper bound would require restrictions on the records and success supports. The optimum for guessing the shift itself is **at least** $1/16$, regardless of uniformity. That lower bound concerns a different event from an invalid allocation. The full payload model supplies no proven small $m$ or $k$. The number of stored shift values is not a bound on the number of transcripts.
 
+## 8A. When does one in sixteen apply?
+
+### A single MTE comparison
+
+[Arm Memory Tagging Extension](https://docs.kernel.org/arch/arm64/memory-tagging-extension.html) compares a four-bit logical tag with an allocation tag on a checked access. Suppose the logical tag is fixed given the available information and the allocation tag is still uniform over all 16 values. Exactly one value matches. The match probability is $1/16$ and the mismatch probability is $15/16$. This describes one comparison. Tag selection can exclude values and the checking mode determines how a mismatch is handled. The calculation does not predict the probability of a program-wide compromise.
+
+The patch derives a shift from address bits and reuses it for a cache or arena. It decodes a link with that shift. There is no equality test between a supplied shift and the cached shift. To transfer the calculation, we need a condition on the actual success event.
+
+### Corollary 9A. One compatible shift per decision
+
+Fix a complete record $o$ as in section 7. Assume **exclusivity**. For every fixed decision $a$, at most one shift $s$ has $g(a,s)>0$. Let $r_s=\max_a g(a,s)$, where the gain includes the conditional mass of shift $s$. Then
+
+$$
+V=\max_s r_s,\qquad W=\sum_s r_s,\qquad V\le\max_s q_s.
+$$
+
+**Proof.** Each row sum equals its largest entry because at most one entry is positive. Maximizing over rows gives the largest entry of the whole table. Disclosing the shift allows a separate optimum in each column. Every column optimum is at most its probability mass. [Section 8B](#8b-strict-improvement-without-uniformity) quantifies the reduction in success for arbitrary probabilities.
+
+If the shift is also uniform **after the complete record**, then $V\le1/16$. If knowing the shift guarantees success ($W=1$), every $r_s=q_s$ because their nonnegative gaps sum to zero. Under exclusivity and $W=1$, $V=1/16$ holds exactly when all 16 posterior masses are equal. Without guaranteed success, $V$ can be smaller. A uniform blind guess of the shift itself always matches with probability $1/16$, while the best guess matches with probability $\max_s q_s\ge1/16$.
+
+[Sixteen.v](Sixteen.v) checks the identities, strict comparison and conditional ceiling. [Checks.v](Checks.v) gives abstract uniform examples with success $1/16$, $2/16$ and $1$ as the number of compatible values changes. They illustrate the logic without making any claim about which decisions exist in glibc.
+
+**Verdict.** Neither exclusivity for invalid returns nor uniformity after every record is established for the patch. Section 11A tests a necessary marginal condition for the latter. Even a valid $1/16$ ceiling would need a matched stock comparison to establish a reduction in invalid returns.
+
+## 8B. Strict improvement without uniformity
+
+**Theorem 9B.** Fix the same complete record $o$, decision set and success event in both experiments. Assume each fixed decision can succeed for at most one shift. Hiding the shift strictly reduces optimal success **if and only if two distinct shifts each allow success with positive probability given this record**. The successful decisions may differ.
+
+For each shift, let $q_s=\Pr[S=s\mid o]$ and let $u_s$ be the best success probability conditional on $o$ and $S=s$. Write $r_s=q_s u_s$, taking $r_s=0$ for an impossible shift. A possible shift contributes nothing if every decision fails on it.
+
+### Proof and quantitative bound
+
+With disclosure, the decision can depend on $s$, so the optimal success probability is $W=\sum_s r_s$. Without disclosure, a single decision can collect at most one contribution. Choosing the optimal decision for a largest contribution attains $V=\max_s r_s$. Randomization averages the success probabilities of fixed decisions and cannot increase this maximum.
+
+Choose any maximizing shift $s^*$. For any two distinct shifts $i,j$,
+
+$$
+W-V=\sum_{s\ne s^*}r_s\ \ge\ \min(r_i,r_j).
+$$
+
+At least one of $i,j$ remains in the sum, even if several shifts tie for first place. If both contributions are positive, the difference is strictly positive. If at most one contribution is positive, its value accounts for the entire sum and $V=W$. This proves both directions. The second-largest contribution gives the strongest bound of this form.
+
+**Example.** Suppose two shifts contribute $9/24$ and $1/24$ and all other contributions are zero. Disclosure gives $10/24$ and hiding gives $9/24$. The reduction is exactly $1/24$, even though disclosure does not guarantee success. For contributions $1-\varepsilon$ and $\varepsilon$ with $0<\varepsilon<1/2$, the reduction is $\varepsilon$. Strict improvement alone gives no fixed positive minimum across distributions.
+
+### Averaging over observations
+
+One such record $o$ of positive probability suffices in a finite model. At every other record the decision maker can ignore the disclosed shift, so no other record can offset this improvement. With the same record distribution in both experiments,
+
+$$
+\bar W-\bar V\ \ge\ \Pr[O=o]\min(r_i(o),r_j(o))>0.
+$$
+
+[Sixteen.v](Sixteen.v) checks the criterion in `strict_gain`, the lower bound in `two_shift_gap` and the average bound in `record_gap`. The last theorem uses joint weights that already include the probability of the record. [Checks.v](Checks.v) covers one positive contribution, a tight two-shift bound and a second record with no improvement.
+
+**Scope.** This comparison changes only disclosure. Applying it to invalid returns requires a proof of exclusivity and two positive contributions at the same record. Observing multiple shift values across runs establishes neither premise.
+
 ## 9. Repeated and adaptive observations
 
 The number of possible transcripts can be very large even when most outcomes are uninformative. A second bound uses the conditional observation probabilities themselves.
@@ -310,6 +368,69 @@ $$
 
 Here $d/n$ is 1 or 5. The program also checks each downward-rounded entropy floor by integer comparison. Independence remains a sampling assumption.
 
+## 11A. Do the recorded shifts look uniform?
+
+If $\Pr[S=s\mid O=o]=1/16$ for every feasible record in a given population, averaging over $o$ gives $\Pr[S=s]=1/16$. This necessary condition can be tested using the validation histograms. Passing a marginal test cannot prove conditional uniformity.
+
+**Hypothesis and sample.** We performed a retrospective check of the same six validation groups in section 10. Each null hypothesis specifies a uniform marginal distribution on the 16 shifts in that fixture population. We use the same independent, stable process-launch assumption and $n=1024$ launches per group. Each tcache launch contributes the fraction of its five threads with a given shift. This permits arbitrary within-process dependence.
+
+### Upper-tail calculation
+
+For a fixed shift, the process-level observations belong to $[0,1]$ and have null mean $p=1/16$. Apply the convexity and exponential argument in section 11 with $\lambda>0$ to bound the probability that the observed share is at least $r\ge p$ by $\exp[-nD(r\Vert p)]$. At $r=p$ use the trivial bound 1.
+
+Here $r$ is the **largest** empirical share. Under the null, any one of 16 shifts could be the maximizer. A union bound over those shifts and a Bonferroni adjustment across the six groups give the following conservative upper bound on the adjusted p-value.
+
+$$
+p_{\mathrm{adj}}\le\min\{1,\ 96\exp[-1024D(r\Vert 1/16)]\}.
+$$
+
+Unlike the lower-tail argument in section 11, this upper-tail test must account for choosing the largest observed frequency. The two statistical families are separate. [bounds.py](bounds.py) rounds each upper bound upward to six decimal places by raising the inequality to the integer power $d/n$ from section 11 and comparing integer products.
+
+| Build | Group | Adjusted p-value upper bound |
+|---|---|---:|
+| `plaincombined` | tcache | 0.000541 |
+| `plaincombined` | main | 1.000000 |
+| `plaincombined` | worker | 1.000000 |
+| `combined` | tcache | 0.001271 |
+| `combined` | main | 1.000000 |
+| `combined` | worker | 1.000000 |
+
+**Interpretation.** Both tcache groups depart from exact marginal uniformity at a family-wise 5% level under these sampling assumptions. The four fastbin bounds are inconclusive. A bound of one supplies no evidence for uniformity. The p-values concern repeated samples under the uniformity hypothesis. They are neither shift-guessing probabilities nor probabilities of redirecting an allocation.
+
+The measured tcache mixture includes five thread roles. These results should not be transferred to a different process population, thread selection, configuration or observation model without additional evidence.
+
+## 11B. Does ASLR make the tcache shift uniform?
+
+On a 4 KiB page system, let $J$ be the page number of the thread-local slot `&tcache`. The shift is $S=12+(J\bmod 16)$. If $J=R+c$ for a fixed page offset $c$ and $R$ is uniform modulo 16, then
+
+$$
+\Pr[S=12+j]=\Pr[R\equiv j-c\pmod{16}]=1/16
+\qquad (0\le j<16).
+$$
+
+Adding a constant just permutes the residues. Even if threads are dependent, mixing uniform thread distributions with fixed weights preserves uniformity. Dependence affects the uncertainty of the estimate.
+
+[Linux ASLR](https://docs.kernel.org/admin-guide/sysctl/kernel.html#randomize-va-space) randomizes several base addresses. Its specification gives no uniformity guarantee for the final TLS page number modulo 16. [glibc 2.39](https://github.com/bminor/glibc/blob/glibc-2.39/nptl/allocatestack.c#L299-L399) accounts for stack alignment and guard size when allocating a worker stack and placing TLS. The fixed-offset premise needs separate justification for each population.
+
+### Fresh measurements by thread role
+
+We ran 4,096 new processes on x86-64 Linux 7.0.0-48-generic with `randomize_va_space=2`, 4 KiB pages, an 8 MiB stack limit and GDB randomization left enabled. Each build and guard setting had eight batches of 128 launches. Both loaders and libraries matched the archived hashes. We used the [thread fixture](../tests/threads.c) with four workers and `tcache_count=1`.
+
+Each cell shows the largest count and its share in that column. A uniform distribution assigns **6.25% to each fixed value**. The sample maximum can exceed that even under uniformity.
+
+| Worker guard | Build | Main / 1,024 | Workers / 4,096 | All / 5,120 |
+|---|---|---:|---:|---:|
+| default | `plaincombined` | 79 (7.71%) | 482 (11.77%) | 549 (10.72%) |
+| default | `combined` | 81 (7.91%) | 479 (11.69%) | 547 (10.68%) |
+| 64 KiB | `plaincombined` | 78 (7.62%) | 593 (14.48%) | 663 (12.95%) |
+| 64 KiB | `combined` | 73 (7.13%) | 584 (14.26%) | 653 (12.75%) |
+
+**Test.** We applied section 11A assuming the 1,024 launches in each configuration were independent and identically distributed. Each launch contributes the fraction of matching threads among one, four or five threads. We adjusted for $2\times2\times3\times16=192$ comparisons within this new experiment. All 16 values appeared in every group. The adjusted p-value upper bounds were below $10^{-6}$ for workers and below $0.00012$ for all threads pooled. Each main-thread bound was 1 and inconclusive.
+
+**Scope.** This rejects uniformity for the worker mixture in this fixture. The data leave open the cause of the deviation, the distribution of each individual worker and the behavior of other applications. Section 8A still requires conditional uniformity and a separate condition on success.
+
+**Data.** A temporary copy of [verify.py](../tests/verify.py) checked the stopped thread's Linux TID against the process ID at `sample_ready` and counted that thread separately from the workers in both `default` and `guard64k` runs. We checked all 16 shift labels in each of the 32 batch files before aggregation. The [saved counts](role-counts.csv) pair main and worker frequencies for each value, sorted by decreasing pooled count within each configuration. These ranks omit shift labels and batch identifiers. [test_bounds.py](test_bounds.py) rechecks the table and bounds from these counts. Repeating the collection requires the same role split in the fixture.
+
 ## 12. Verification record and reproduction
 
 The subject is the repository patch `glibc-2.39-enhanced-safe-linking.patch`. The runner checks its SHA-256 before compiling anything.
@@ -324,13 +445,13 @@ The subject is the repository patch `glibc-2.39-enhanced-safe-linking.patch`. Th
 |---|---|
 | Lists, Trace, Concrete | Representation, arbitrary-length legal operations and terminal-only selection |
 | Atomic, Publication | Retry, removal, exclusive detachment, uniqueness and terminal erasure |
-| Security, Sharp, Ambiguity | Decision bounds, sharp endpoints and exact ambiguity criterion |
+| Security, Sharp, Ambiguity, Sixteen | Decision bounds, sharp endpoints, ambiguity and the conditional 1/16 result |
 | Observation, Adaptive, Checks | Covering subsets, adaptive channels and regression examples |
 | terminal.smt2 | Fixed-width helper expressions, under the stated instruction semantics |
 
-Coq 8.20.1 compiled the modules and `coqchk` rechecked them. Each of 50 selected `Print Assumptions` outputs reported a closed global context. Explicit premises remain in the theorems. Z3 4.13.3 found feasible premises and unsatisfiable negations for all 12 properties. Q01–03 cover shifts and XOR, Q04–08 selectors and cache operations, and Q09–12 fastbin representation, stopping and round trips.
+Coq 8.20.1 compiled the modules and `coqchk` rechecked them. Each of 57 selected `Print Assumptions` outputs reported a closed global context. Explicit premises remain in the theorems. Z3 4.13.3 found feasible premises and unsatisfiable negations for all 12 properties. Q01–03 cover shifts and XOR, Q04–08 selectors and cache operations, and Q09–12 fastbin representation, stopping and round trips.
 
-The [extracted C tests](../tests/unit.sh) passed for both builds, including 8,448 tcache removals per build, the full 16-bit selector range, refill boundaries and fastbin links. The harness counted 23/24 and 29/32 executable lines in `helpers.h` and 9/9 in each `links.h`. The seven Python tests cover the archived and new tables, invalid inputs and confidence inversion. No allocator code or benchmark workload was changed.
+The [extracted C tests](../tests/unit.sh) passed for both builds, including 8,448 tcache removals per build, the full 16-bit selector range, refill boundaries and fastbin links. The harness counted 23/24 and 29/32 executable lines in `helpers.h` and 9/9 in each `links.h`. The nine Python tests cover the archived and new tables, invalid inputs, confidence inversion and uniformity bounds. No allocator code or benchmark workload was changed.
 
 ### Commands from the repository root
 

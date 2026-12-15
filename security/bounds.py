@@ -1,4 +1,4 @@
-"""Joint 95% one-sided limits for six shift populations and four top-m masses."""
+"""Simultaneous top-m confidence limits and a separate test of uniform shifts."""
 from math import ceil, floor, log, log2, log1p
 from pathlib import Path
 
@@ -63,6 +63,31 @@ def certified(counts, k):
     return u
 
 
+def uniform_p_upper(counts):
+    """Round the adjusted upper-tail bound up to 1e-6 using integer powers."""
+    d = sum(counts)
+    if (len(counts) != 16 or d not in (N, N * hist.THREADS)
+            or any(type(c) is not int or c < 0 for c in counts)):
+        raise ValueError('expected 16 nonnegative validation frequencies')
+    a = max(counts)
+    b = d - a
+    scale = 1_000_000
+    multiplicity = 16 * len(BUILDS) * 3
+    # Invert u >= 96 exp(-N D(a/d || 1/16)) on a fixed grid.
+    # The exponent d/N clears the fractional powers for clustered samples.
+    power = d // N
+    numerator = (scale * multiplicity) ** power * d ** a * (15 * d) ** b
+    denominator = (16 * a) ** a * (16 * b) ** b
+    lo, hi = 0, scale
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if mid ** power * denominator >= numerator:
+            hi = mid
+        else:
+            lo = mid
+    return hi / scale
+
+
 def batch(build, i, root):
     with (root / f'singletons-{build}-{i}.csv').open(newline='') as stream:
         tcache = hist.singleton_counts(stream)
@@ -89,6 +114,9 @@ def report(root=ROOT):
             raise ArithmeticError('invalid entropy floor')
         lines.append(f'| `{build}` | {group} | {max(counts)}/{sum(counts)} | '
                      f'{cells} | {bits / 1000:.3f} |')
+    lines.extend(('', '| Build | Group | Adjusted p-value upper bound |', '|---|---|---:|'))
+    for build, group, counts in cohort(root):
+        lines.append(f'| `{build}` | {group} | {uniform_p_upper(counts):.6f} |')
     return '\n'.join(lines)
 
 

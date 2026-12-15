@@ -15,18 +15,18 @@ trap 'rm -rf -- "$work"' EXIT
 for tool in coqc coqchk z3 python3; do
     command -v "$tool" >/dev/null || { echo "missing $tool" >&2; exit 1; }
 done
-modules=(Security Checks Ambiguity Sharp Observation Lists Trace Concrete Atomic Publication Adaptive)
+modules=(Security Ambiguity Sharp Sixteen Checks Observation Lists Trace Concrete Atomic Publication Adaptive)
 for module in "${modules[@]}"; do cp "$here/$module.v" "$work/"; done
 (
     cd "$work"
     for module in "${modules[@]}"; do
         coqc "$module.v" >> assumptions
     done
-    for ((i=0; i<50; ++i)); do echo 'Closed under the global context'; done > expected
+    for ((i=0; i<57; ++i)); do echo 'Closed under the global context'; done > expected
     diff -u expected assumptions
     coqchk -silent "${modules[@]}"
 )
-echo "PASS Coq kernel, 50 assumption checks and regression examples"
+echo "PASS Coq kernel, 57 assumption checks and regression examples"
 z3 "$here/terminal.smt2" > "$work/results"
 for ((i=0; i<12; ++i)); do printf 'sat\nunsat\n'; done > "$work/expected"
 diff -u "$work/expected" "$work/results"
