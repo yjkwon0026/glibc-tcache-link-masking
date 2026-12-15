@@ -49,7 +49,7 @@ The allocator can identify the last entry from the remaining tcache count or a m
 
 ### Variable shifts
 
-We explored several ways to limit what an observer could learn from encoded links while keeping runtime overhead low. We chose to vary the shift because it preserves Safe-Linking's shift-and-XOR operation and requires only a small change to how the allocator computes the mask.
+We explored several ways to limit what an observer could learn from encoded links while keeping runtime overhead low. We chose to vary the shift because it preserves Safe-Linking's shift-and-XOR operation and requires only a small change to how the allocator computes the mask. Variable shifts aim to increase uncertainty rather than provide deterministic link integrity. Because larger shifts also narrow the mask, whether this trade-off improves security over stock glibc's fixed shift remains open.
 
 The allocator derives the shift once per thread cache or arena. Both `PROTECT_PTR` and `REVEAL_PTR` reuse the cached shift, so the allocator can recover the original pointer by applying the same XOR mask again. This keeps shift selection out of individual link operations.
 
