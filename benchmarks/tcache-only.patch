@@ -1,0 +1,196 @@
+--- a/malloc/malloc.c
++++ b/malloc/malloc.c
+@@ -3119,11 +3119,68 @@
+ {
+   uint16_t counts[TCACHE_MAX_BINS];
+   tcache_entry *entries[TCACHE_MAX_BINS];
++  unsigned int shift;
+ } tcache_perthread_struct;
+ 
+ static __thread bool tcache_shutting_down = false;
+ static __thread tcache_perthread_struct *tcache = NULL;
+ 
++/* Select bits 12..15 of the TLS slot address once per cache.
++   Only nonterminal tcache links store an encoded successor.  */
++#define TCACHE_SHIFT(slot) (12u + (((uintptr_t) (slot) >> 12) & 0x0fu))
++/* The experimental build may opt in to BMI2 for tcache links alone.  */
++static __always_inline uintptr_t
++tcache_mask (uintptr_t position, unsigned int shift)
++{
++#if defined __x86_64__ && __SIZEOF_POINTER__ == 8 \
++    && (defined __BMI2__ || (defined TCACHE_USE_SHRX && TCACHE_USE_SHRX))
++# define TCACHE_SELECT_LINK 1
++  uintptr_t mask;
++  __asm__ ("shrx {%2, %1, %0|%0, %1, %2}"
++           : "=r" (mask) : "r" (position), "r" ((uintptr_t) shift));
++  return mask;
++#else
++  return position >> shift;
++#endif
++}
++#define TCACHE_PROTECT(pos, ptr, shift) \
++  ((__typeof (ptr)) (tcache_mask ((uintptr_t) (pos), shift) ^ (uintptr_t) (ptr)))
++/* A head has a successor exactly when the original bin count exceeds one.
++   This decision is independent of the decrement used to update the bin.  */
++static __always_inline uintptr_t
++tcache_head_link (uintptr_t link, uint16_t count)
++{
++#ifdef TCACHE_SELECT_LINK
++  /* Comparing one against count sets carry precisely for count > 1.  */
++  uintptr_t keep = 1;
++  __asm__ ("cmp {%1, %0|%0, %1}\n\t"
++           "sbb {%0, %0|%0, %0}"
++           : "+r" (keep) : "r" ((uintptr_t) count) : "cc");
++  return link & keep;
++#else
++  return link & -(uintptr_t) (count > 1);
++#endif
++}
++
++static __always_inline uintptr_t
++tcache_put_link (uintptr_t link, uint16_t count)
++{
++#if defined __x86_64__ && __SIZEOF_POINTER__ == 8 \
++    && (defined __BMI__ || (defined TCACHE_USE_BMI1 && TCACHE_USE_BMI1))
++  uintptr_t mask;
++  __asm__ ("blsr {%k1, %k0|%k0, %k1}\n\t"
++           "sbb {%0, %0|%0, %0}"
++           : "=r" (mask) : "r" ((unsigned int) count) : "cc");
++  __asm__ ("andn {%1, %2, %0|%0, %2, %1}"
++           : "=r" (link) : "r" (link), "r" (mask) : "cc");
++  return link;
++#else
++  return link & -(uintptr_t) (count != 0);
++#endif
++}
++
++#define TCACHE_REVEAL(ptr, shift) TCACHE_PROTECT (&(ptr), ptr, shift)
++
+ /* Process-wide key to try and catch a double-free in the same thread.  */
+ static uintptr_t tcache_key;
+ 
+@@ -3162,32 +3219,44 @@
+      detect a double free.  */
+   e->key = tcache_key;
+ 
+-  e->next = PROTECT_PTR (&e->next, tcache->entries[tc_idx]);
++  uintptr_t link = (uintptr_t) TCACHE_PROTECT (&e->next, tcache->entries[tc_idx],
++                                             tcache->shift);
++  e->next = (tcache_entry *) tcache_put_link (link, tcache->counts[tc_idx]);
+   tcache->entries[tc_idx] = e;
+   ++(tcache->counts[tc_idx]);
+ }
+ 
+ /* Caller must ensure that we know tc_idx is valid and there's
+    available chunks to remove.  Removes chunk from the middle of the
+-   list.  */
++   list.  LEFT includes the current entry and all its successors.  */
+ static __always_inline void *
+-tcache_get_n (size_t tc_idx, tcache_entry **ep)
++tcache_get_n (size_t tc_idx, tcache_entry **ep, size_t left)
+ {
+   tcache_entry *e;
+   if (ep == &(tcache->entries[tc_idx]))
+     e = *ep;
+   else
+-    e = REVEAL_PTR (*ep);
++    e = TCACHE_REVEAL (*ep, tcache->shift);
+ 
+   if (__glibc_unlikely (!aligned_OK (e)))
+     malloc_printerr ("malloc(): unaligned tcache chunk detected");
+ 
+-  if (ep == &(tcache->entries[tc_idx]))
+-      *ep = REVEAL_PTR (e->next);
++  /* At the head the original count decides whether to keep
++     the decoded link.  Middle removals still use the suffix length.  */
++  uint16_t remaining = tcache->counts[tc_idx] - 1;
++  if (ep == &tcache->entries[tc_idx])
++    {
++      tcache_entry *next = TCACHE_REVEAL (e->next, tcache->shift);
++      *ep = (tcache_entry *) tcache_head_link ((uintptr_t) next,
++                                               tcache->counts[tc_idx]);
++    }
++  else if (left == 1)
++    *ep = NULL;
+   else
+-    *ep = PROTECT_PTR (ep, REVEAL_PTR (e->next));
++    *ep = TCACHE_PROTECT (ep, TCACHE_REVEAL (e->next, tcache->shift),
++                          tcache->shift);
+ 
+-  --(tcache->counts[tc_idx]);
++  tcache->counts[tc_idx] = remaining;
+   e->key = 0;
+   return (void *) e;
+ }
+@@ -3196,14 +3265,15 @@
+ static __always_inline void *
+ tcache_get (size_t tc_idx)
+ {
+-  return tcache_get_n (tc_idx, & tcache->entries[tc_idx]);
++  return tcache_get_n (tc_idx, &tcache->entries[tc_idx],
++                       tcache->counts[tc_idx]);
+ }
+ 
+ /* Iterates through the tcache linked list.  */
+ static __always_inline tcache_entry *
+-tcache_next (tcache_entry *e)
++tcache_next (tcache_entry *e, size_t left, unsigned int shift)
+ {
+-  return (tcache_entry *) REVEAL_PTR (e->next);
++  return left <= 1 ? NULL : TCACHE_REVEAL (e->next, shift);
+ }
+ 
+ static void
+@@ -3224,13 +3294,14 @@
+      heap for coalescing.  */
+   for (i = 0; i < TCACHE_MAX_BINS; ++i)
+     {
+-      while (tcache_tmp->entries[i])
++      size_t left = tcache_tmp->counts[i];
++      while (left != 0 && tcache_tmp->entries[i])
+ 	{
+ 	  tcache_entry *e = tcache_tmp->entries[i];
+ 	  if (__glibc_unlikely (!aligned_OK (e)))
+ 	    malloc_printerr ("tcache_thread_shutdown(): "
+ 			     "unaligned tcache chunk detected");
+-	  tcache_tmp->entries[i] = REVEAL_PTR (e->next);
++	  tcache_tmp->entries[i] = tcache_next (e, left--, tcache_tmp->shift);
+ 	  __libc_free (e);
+ 	}
+     }
+@@ -3269,6 +3340,7 @@
+     {
+       tcache = (tcache_perthread_struct *) victim;
+       memset (tcache, 0, sizeof (tcache_perthread_struct));
++      tcache->shift = TCACHE_SHIFT (&tcache);
+     }
+ 
+ }
+@@ -3621,14 +3693,15 @@
+ 	/* The tcache itself isn't encoded, but the chain is.  */
+ 	tcache_entry **tep = & tcache->entries[tc_idx];
+ 	tcache_entry *te = *tep;
++	size_t left = tcache->counts[tc_idx];
+ 	while (te != NULL && !PTR_IS_ALIGNED (te, alignment))
+ 	  {
+ 	    tep = & (te->next);
+-	    te = tcache_next (te);
++	    te = tcache_next (te, left--, tcache->shift);
+ 	  }
+ 	if (te != NULL)
+ 	  {
+-	    void *victim = tcache_get_n (tc_idx, tep);
++	    void *victim = tcache_get_n (tc_idx, tep, left);
+ 	    return tag_new_usable (victim);
+ 	  }
+       }
+@@ -4531,7 +4604,8 @@
+ 	    LIBC_PROBE (memory_tcache_double_free, 2, e, tc_idx);
+ 	    for (tmp = tcache->entries[tc_idx];
+ 		 tmp;
+-		 tmp = REVEAL_PTR (tmp->next), ++cnt)
++		 tmp = tcache_next (tmp, tcache->counts[tc_idx] - cnt,
++                                    tcache->shift), ++cnt)
+ 	      {
+ 		if (cnt >= mp_.tcache_count)
+ 		  malloc_printerr ("free(): too many chunks detected in tcache");

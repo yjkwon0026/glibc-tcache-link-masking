@@ -1,0 +1,156 @@
+base
+000000000009ca80 <_int_free>:
+   9ca80:	push   r15
+   9ca88:	push   r14
+   9ca8a:	push   r12
+   9ca8c:	push   rbp
+   9ca8d:	push   rbx
+000000000009d6d0 <_int_malloc>:
+   9d6d0:	push   r15
+   9d6d2:	push   r14
+   9d6d4:	push   r13
+   9d6d6:	push   r12
+   9d6d8:	push   rbp
+   9d6d9:	push   rbx
+   9d8e1:	cmovb  r13,rdx
+000000000009f5e0 <__libc_free>:
+   9f5ed:	push   rbx
+000000000009eed0 <__libc_malloc>:
+   9eed4:	push   rbp
+   9eed8:	push   rbx
+000000000009b2b0 <malloc_consolidate>:
+   9b2b0:	push   r15
+   9b2b6:	push   r14
+   9b2bb:	push   r13
+   9b2bd:	push   r12
+   9b2c3:	push   rbp
+   9b2c4:	push   rbx
+reset
+000000000009ca80 <_int_free>:
+   9ca80:	push   r15
+   9ca85:	push   r14
+   9ca87:	push   r13
+   9ca89:	push   r12
+   9ca8b:	push   rbp
+   9ca8c:	push   rbx
+   9cc72:	shrx   rdx,r15,rdx
+   9cc77:	blsr   ecx,ecx
+   9cc7c:	sbb    rcx,rcx
+   9cc87:	andn   rdx,rcx,rdx
+   9ce99:	shrx   rax,r10,rax
+000000000009d740 <_int_malloc>:
+   9d749:	push   r15
+   9d755:	push   r14
+   9d757:	push   r13
+   9d759:	push   r12
+   9d75b:	push   rbp
+   9d75c:	push   rbx
+   9d85f:	shrx   r10,rax,r10
+   9d86c:	blsr   r14d,r14d
+   9d871:	sbb    r14,r14
+   9d874:	andn   r10,r14,r10
+   9d971:	cmovb  r13,rdx
+   9de3c:	shrx   rax,rdi,rax
+   9de4a:	sbb    rsi,rsi
+   9df86:	blsr   r10d,r10d
+   9df8b:	sbb    r10,r10
+   9df98:	shrx   rbp,rdi,rbp
+   9dfa5:	andn   rbp,r10,rbp
+   9e07f:	blsr   r15d,r15d
+   9e084:	sbb    r15,r15
+   9e093:	shrx   r10,r14,r10
+   9e0a0:	andn   r10,r15,r10
+000000000009f720 <__libc_free>:
+   9f72d:	push   rbx
+000000000009efd0 <__libc_malloc>:
+   9efd4:	push   rbp
+   9efd8:	push   rbx
+   9f151:	shrx   rdi,rdx,rdi
+   9f15c:	sbb    r8,r8
+000000000009b2b0 <malloc_consolidate>:
+   9b2b0:	push   r15
+   9b2b6:	push   r14
+   9b2bb:	push   r13
+   9b2bd:	push   r12
+   9b2c3:	push   rbp
+   9b2c4:	push   rbx
+plaincombined
+000000000009cab0 <_int_free>:
+   9cab0:	push   r15
+   9cab8:	push   r14
+   9caba:	push   r13
+   9cabc:	push   r12
+   9cabe:	push   rbp
+   9cabf:	push   rbx
+000000000009d7c0 <_int_malloc>:
+   9d7c0:	push   r15
+   9d7c2:	push   r14
+   9d7c4:	push   r13
+   9d7c6:	push   r12
+   9d7c8:	push   rbp
+   9d7c9:	push   rbx
+   9da6a:	cmovb  rbp,r8
+000000000009f810 <__libc_free>:
+   9f81d:	push   rbx
+000000000009f0d0 <__libc_malloc>:
+   9f0d4:	push   rbp
+   9f0d8:	push   rbx
+000000000009b2b0 <malloc_consolidate>:
+   9b2b0:	push   r15
+   9b2b9:	push   r14
+   9b2bb:	push   r13
+   9b2c1:	push   r12
+   9b2c3:	push   rbp
+   9b2c4:	push   rbx
+combined
+000000000009cad0 <_int_free>:
+   9cad0:	push   r15
+   9cad5:	push   r14
+   9cad7:	push   r13
+   9cad9:	push   r12
+   9cadb:	push   rbp
+   9cadc:	push   rbx
+   9cbf4:	shrx   rdi,r11,rdi
+   9cc92:	shrx   rax,r11,rax
+   9cd02:	shrx   rdx,r15,rdx
+   9cd0f:	blsi   ecx,r8d
+   9cd14:	sbb    rcx,rcx
+   9cf1d:	shrx   rax,r10,rax
+000000000009d7e0 <_int_malloc>:
+   9d7e9:	push   r15
+   9d7f2:	push   r14
+   9d7f4:	push   r13
+   9d7f6:	push   r12
+   9d7fb:	push   rbp
+   9d7fc:	push   rbx
+   9d86c:	shrx   rax,rax,rcx
+   9d8e8:	shrx   rax,rax,rsi
+   9d91a:	shrx   rdi,r8,rdi
+   9d929:	blsi   r14d,r15d
+   9d92e:	cmovb  r14,rdi
+   9d98c:	shrx   rax,rax,rsi
+   9da7c:	cmovb  r9,rdx
+   9dbe4:	shrx   rax,rax,rcx
+   9df43:	shrx   rax,r8,rax
+   9df51:	sbb    rsi,rsi
+   9e048:	shrx   rdi,r8,rdi
+   9e055:	blsi   r11d,r15d
+   9e05a:	sbb    r11,r11
+   9e122:	shrx   r13,r15,r13
+   9e136:	blsi   r10d,r15d
+   9e13b:	sbb    r10,r10
+000000000009f760 <__libc_free>:
+   9f76d:	push   rbx
+000000000009f010 <__libc_malloc>:
+   9f014:	push   rbp
+   9f018:	push   rbx
+   9f191:	shrx   rdi,rdx,rdi
+   9f19c:	sbb    r8,r8
+000000000009b2b0 <malloc_consolidate>:
+   9b2b0:	push   r15
+   9b2b9:	push   r14
+   9b2bb:	push   r13
+   9b2c1:	push   r12
+   9b2c3:	push   rbp
+   9b2c4:	push   rbx
+   9b307:	shrx   rbp,rbp,rsi

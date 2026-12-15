@@ -1,0 +1,486 @@
+--- a/malloc/malloc.c
++++ b/malloc/malloc.c
+@@ -326,9 +326,26 @@
+    It assumes a minimum page size of 4096 bytes (12 bits).  Systems with
+    larger pages provide less entropy, although the pointer mangling
+    still works.  */
+-#define PROTECT_PTR(pos, ptr) \
+-  ((__typeof (ptr)) ((((size_t) pos) >> 12) ^ ((size_t) ptr)))
+-#define REVEAL_PTR(ptr)  PROTECT_PTR (&ptr, ptr)
++/* Shared link mask.  */
++static __always_inline uintptr_t
++safe_link_mask (uintptr_t pos, unsigned int shift)
++{
++#if defined __x86_64__ && __SIZEOF_POINTER__ == 8 \
++    && (defined __BMI2__ || (defined SAFE_LINK_USE_SHRX && SAFE_LINK_USE_SHRX))
++# define TCACHE_SELECT_LINK 1
++  uintptr_t mask;
++  __asm__ ("shrx {%2, %1, %0|%0, %1, %2}"
++           : "=r" (mask) : "r" (pos), "r" ((uintptr_t) shift));
++  return mask;
++#else
++  return pos >> shift;
++#endif
++}
++
++#define PROTECT_PTR(pos, ptr, shift) \
++  ((__typeof (ptr)) (safe_link_mask ((uintptr_t) (pos), (shift)) \
++                    ^ (uintptr_t) (ptr)))
++#define REVEAL_PTR(ptr, shift) PROTECT_PTR (&(ptr), ptr, shift)
+ 
+ /*
+   The REALLOC_ZERO_BYTES_FREES macro controls the behavior of realloc (p, 0)
+@@ -1820,6 +1837,7 @@
+   /* Set if the fastbin chunks contain recently inserted free blocks.  */
+   /* Note this is a bool but not all targets support atomics on booleans.  */
+   int have_fastchunks;
++  unsigned int fastbin_shift;  /* Immutable once the arena is ready.  */
+ 
+   /* Fastbins */
+   mfastbinptr fastbinsY[NFASTBINS];
+@@ -1853,6 +1871,49 @@
+   INTERNAL_SIZE_T max_system_mem;
+ };
+ 
++/* Fastbin link helpers.  */
++/* An incoming link is P for a regular node and P +
++   MALLOC_ALIGN_MASK for the last.
++   Include the marker in the protected link and in the head CAS.  Only
++   access chunks after normalizing the pointer.  The two valid encodings
++   have opposite low alignment bits.  A terminal fd is never followed.  */
++static __always_inline int
++fastbin_misaligned (mchunkptr raw)
++{
++  /* Adding one maps the two valid alignment patterns to 0 and 1.  */
++  uintptr_t bits = misaligned_chunk (raw);
++  return ((bits + 1) & (MALLOC_ALIGN_MASK - 1)) != 0;
++}
++
++static __always_inline mchunkptr
++fastbin_ptr (mchunkptr raw)
++{
++  if (MALLOC_ALIGNMENT != CHUNK_HDR_SZ && raw == NULL)
++    return NULL;
++  return (mchunkptr) ((uintptr_t) raw - misaligned_chunk (raw));
++}
++
++static __always_inline mchunkptr
++fastbin_link (mstate av, mchunkptr p, mchunkptr old)
++{
++  if (old == NULL)
++    {
++      p->fd = NULL;
++      return (mchunkptr) ((uintptr_t) p + MALLOC_ALIGN_MASK);
++    }
++  p->fd = PROTECT_PTR (&p->fd, old, av->fastbin_shift);
++  return p;
++}
++
++static __always_inline mchunkptr
++fastbin_next (mstate av, mchunkptr raw)
++{
++  if (misaligned_chunk (raw))
++    return NULL;
++  return REVEAL_PTR (raw->fd, av->fastbin_shift);
++}
++/* End fastbin link helpers.  */
++
+ struct malloc_par
+ {
+   /* Tunable parameters */
+@@ -1957,6 +2018,10 @@
+     set_max_fast (DEFAULT_MXFAST);
+   atomic_store_relaxed (&av->have_fastchunks, false);
+ 
++  /* Use arena address bits 26..29, above the default 64 MiB secondary
++     heap alignment on x86-64.  All threads share the arena's shift.  */
++  uintptr_t address = (uintptr_t) av;
++  av->fastbin_shift = 12u + ((address >> 26) & 15u);
+   av->top = initial_top (av);
+ }
+ 
+@@ -2298,15 +2363,15 @@
+ 
+       while (p != 0)
+         {
+-	  if (__glibc_unlikely (misaligned_chunk (p)))
++	  if (__glibc_unlikely (fastbin_misaligned (p)))
+ 	    malloc_printerr ("do_check_malloc_state(): "
+ 			     "unaligned fastbin chunk detected");
+           /* each chunk claims to be inuse */
+-          do_check_inuse_chunk (av, p);
+-          total += chunksize (p);
++          do_check_inuse_chunk (av, fastbin_ptr (p));
++          total += chunksize (fastbin_ptr (p));
+           /* chunk belongs in this bin */
+-          assert (fastbin_index (chunksize (p)) == i);
+-	  p = REVEAL_PTR (p->fd);
++          assert (fastbin_index (chunksize (fastbin_ptr (p))) == i);
++	  p = fastbin_next (av, p);
+         }
+     }
+ 
+@@ -3119,11 +3184,57 @@
+ {
+   uint16_t counts[TCACHE_MAX_BINS];
+   tcache_entry *entries[TCACHE_MAX_BINS];
++  unsigned int shift;
+ } tcache_perthread_struct;
+ 
+ static __thread bool tcache_shutting_down = false;
+ static __thread tcache_perthread_struct *tcache = NULL;
+ 
++/* Select bits 12..15 of the TLS slot address once per cache.
++   Only nonterminal tcache links store an encoded successor.  */
++#define TCACHE_SHIFT(slot) (12u + (((uintptr_t) (slot) >> 12) & 0x0fu))
++
++/* A head has a successor exactly when the original bin count exceeds one.
++   This decision is independent of the decrement used to update the bin.  */
++static __always_inline uintptr_t
++tcache_head_link (uintptr_t link, uint16_t count)
++{
++#ifdef TCACHE_SELECT_LINK
++  /* Comparing one against count sets carry precisely for count > 1.  */
++  uintptr_t keep = 1;
++  __asm__ ("cmp {%1, %0|%0, %1}\n\t"
++           "sbb {%0, %0|%0, %0}"
++           : "+r" (keep) : "r" ((uintptr_t) count) : "cc");
++  return link & keep;
++#else
++  return link & -(uintptr_t) (count > 1);
++#endif
++}
++
++static __always_inline uintptr_t
++tcache_put_link (uintptr_t link, uint16_t count, int refill)
++{
++#if defined __x86_64__ && __SIZEOF_POINTER__ == 8 \
++    && (defined __BMI__ || (defined TCACHE_USE_BMI1 && TCACHE_USE_BMI1))
++  /* BLSI returns zero for an empty bin and sets carry otherwise.
++     The fastbin refill loop can select the link directly.  */
++  uintptr_t result;
++  if (refill)
++    __asm__ ("blsi {%k1, %k0|%k0, %k1}\n\t"
++             "cmovc {%2, %0|%0, %2}"
++             : "=&r" (result) : "r" ((unsigned int) count), "r" (link) : "cc");
++  else
++    __asm__ ("blsi {%k1, %k0|%k0, %k1}\n\t"
++             "sbb {%0, %0|%0, %0}\n\t"
++             "and {%2, %0|%0, %2}"
++             : "=&r" (result) : "r" ((unsigned int) count), "r" (link) : "cc");
++  return result;
++#else
++  (void) refill;
++  return link & -(uintptr_t) (count != 0);
++#endif
++}
++
+ /* Process-wide key to try and catch a double-free in the same thread.  */
+ static uintptr_t tcache_key;
+ 
+@@ -3152,9 +3263,9 @@
+ }
+ 
+ /* Caller must ensure that we know tc_idx is valid and there's room
+-   for more chunks.  */
++   for more chunks.  REFILL is a compile-time constant.  */
+ static __always_inline void
+-tcache_put (mchunkptr chunk, size_t tc_idx)
++tcache_put_impl (mchunkptr chunk, size_t tc_idx, int refill)
+ {
+   tcache_entry *e = (tcache_entry *) chunk2mem (chunk);
+ 
+@@ -3162,32 +3273,51 @@
+      detect a double free.  */
+   e->key = tcache_key;
+ 
+-  e->next = PROTECT_PTR (&e->next, tcache->entries[tc_idx]);
++  uintptr_t link = (uintptr_t) PROTECT_PTR (&e->next, tcache->entries[tc_idx],
++                                           tcache->shift);
++  e->next = (tcache_entry *) tcache_put_link (link, tcache->counts[tc_idx],
++                                              refill);
+   tcache->entries[tc_idx] = e;
+   ++(tcache->counts[tc_idx]);
+ }
+ 
++static __always_inline void
++tcache_put (mchunkptr chunk, size_t tc_idx)
++{
++  tcache_put_impl (chunk, tc_idx, 0);
++}
++
+ /* Caller must ensure that we know tc_idx is valid and there's
+    available chunks to remove.  Removes chunk from the middle of the
+-   list.  */
++   list.  LEFT includes the current entry and all its successors.  */
+ static __always_inline void *
+-tcache_get_n (size_t tc_idx, tcache_entry **ep)
++tcache_get_n (size_t tc_idx, tcache_entry **ep, size_t left)
+ {
+   tcache_entry *e;
+   if (ep == &(tcache->entries[tc_idx]))
+     e = *ep;
+   else
+-    e = REVEAL_PTR (*ep);
++    e = REVEAL_PTR (*ep, tcache->shift);
+ 
+   if (__glibc_unlikely (!aligned_OK (e)))
+     malloc_printerr ("malloc(): unaligned tcache chunk detected");
+ 
+-  if (ep == &(tcache->entries[tc_idx]))
+-      *ep = REVEAL_PTR (e->next);
++  /* At the head the original count decides whether to keep
++     the decoded link.  Middle removals still use the suffix length.  */
++  uint16_t remaining = tcache->counts[tc_idx] - 1;
++  if (ep == &tcache->entries[tc_idx])
++    {
++      tcache_entry *next = REVEAL_PTR (e->next, tcache->shift);
++      *ep = (tcache_entry *) tcache_head_link ((uintptr_t) next,
++                                               tcache->counts[tc_idx]);
++    }
++  else if (left == 1)
++    *ep = NULL;
+   else
+-    *ep = PROTECT_PTR (ep, REVEAL_PTR (e->next));
++    *ep = PROTECT_PTR (ep, REVEAL_PTR (e->next, tcache->shift),
++                       tcache->shift);
+ 
+-  --(tcache->counts[tc_idx]);
++  tcache->counts[tc_idx] = remaining;
+   e->key = 0;
+   return (void *) e;
+ }
+@@ -3196,14 +3326,15 @@
+ static __always_inline void *
+ tcache_get (size_t tc_idx)
+ {
+-  return tcache_get_n (tc_idx, & tcache->entries[tc_idx]);
++  return tcache_get_n (tc_idx, &tcache->entries[tc_idx],
++                       tcache->counts[tc_idx]);
+ }
+ 
+ /* Iterates through the tcache linked list.  */
+ static __always_inline tcache_entry *
+-tcache_next (tcache_entry *e)
++tcache_next (tcache_entry *e, size_t left, unsigned int shift)
+ {
+-  return (tcache_entry *) REVEAL_PTR (e->next);
++  return left <= 1 ? NULL : REVEAL_PTR (e->next, shift);
+ }
+ 
+ static void
+@@ -3224,13 +3355,14 @@
+      heap for coalescing.  */
+   for (i = 0; i < TCACHE_MAX_BINS; ++i)
+     {
+-      while (tcache_tmp->entries[i])
++      size_t left = tcache_tmp->counts[i];
++      while (left != 0 && tcache_tmp->entries[i])
+ 	{
+ 	  tcache_entry *e = tcache_tmp->entries[i];
+ 	  if (__glibc_unlikely (!aligned_OK (e)))
+ 	    malloc_printerr ("tcache_thread_shutdown(): "
+ 			     "unaligned tcache chunk detected");
+-	  tcache_tmp->entries[i] = REVEAL_PTR (e->next);
++	  tcache_tmp->entries[i] = tcache_next (e, left--, tcache_tmp->shift);
+ 	  __libc_free (e);
+ 	}
+     }
+@@ -3269,6 +3401,7 @@
+     {
+       tcache = (tcache_perthread_struct *) victim;
+       memset (tcache, 0, sizeof (tcache_perthread_struct));
++      tcache->shift = TCACHE_SHIFT (&tcache);
+     }
+ 
+ }
+@@ -3621,14 +3754,15 @@
+ 	/* The tcache itself isn't encoded, but the chain is.  */
+ 	tcache_entry **tep = & tcache->entries[tc_idx];
+ 	tcache_entry *te = *tep;
++	size_t left = tcache->counts[tc_idx];
+ 	while (te != NULL && !PTR_IS_ALIGNED (te, alignment))
+ 	  {
+ 	    tep = & (te->next);
+-	    te = tcache_next (te);
++	    te = tcache_next (te, left--, tcache->shift);
+ 	  }
+ 	if (te != NULL)
+ 	  {
+-	    void *victim = tcache_get_n (tc_idx, tep);
++	    void *victim = tcache_get_n (tc_idx, tep, left);
+ 	    return tag_new_usable (victim);
+ 	  }
+       }
+@@ -3904,8 +4038,11 @@
+       victim = pp;					\
+       if (victim == NULL)				\
+ 	break;						\
+-      pp = REVEAL_PTR (victim->fd);                                     \
+-      if (__glibc_unlikely (pp != NULL && misaligned_chunk (pp)))       \
++      if (__glibc_unlikely (misaligned_chunk (victim)                  \
++                            && fastbin_misaligned (victim)))          \
++        malloc_printerr ("malloc(): unaligned fastbin chunk detected"); \
++      pp = fastbin_next (av, victim);                               \
++      if (__glibc_unlikely (pp != NULL && fastbin_misaligned (pp)))       \
+ 	malloc_printerr ("malloc(): unaligned fastbin chunk detected"); \
+     }							\
+   while ((pp = catomic_compare_and_exchange_val_acq (fb, pp, victim)) \
+@@ -3920,15 +4057,17 @@
+ 
+       if (victim != NULL)
+ 	{
+-	  if (__glibc_unlikely (misaligned_chunk (victim)))
++	  if (__glibc_unlikely (misaligned_chunk (victim)
++				 && fastbin_misaligned (victim)))
+ 	    malloc_printerr ("malloc(): unaligned fastbin chunk detected 2");
+ 
+ 	  if (SINGLE_THREAD_P)
+-	    *fb = REVEAL_PTR (victim->fd);
++	    *fb = fastbin_next (av, victim);
+ 	  else
+ 	    REMOVE_FB (fb, pp, victim);
+ 	  if (__glibc_likely (victim != NULL))
+ 	    {
++	      victim = fastbin_ptr (victim);
+ 	      size_t victim_idx = fastbin_index (chunksize (victim));
+ 	      if (__builtin_expect (victim_idx != idx, 0))
+ 		malloc_printerr ("malloc(): memory corruption (fast)");
+@@ -3945,17 +4084,19 @@
+ 		  while (tcache->counts[tc_idx] < mp_.tcache_count
+ 			 && (tc_victim = *fb) != NULL)
+ 		    {
+-		      if (__glibc_unlikely (misaligned_chunk (tc_victim)))
++		      if (__glibc_unlikely (misaligned_chunk (tc_victim)
++				   && fastbin_misaligned (tc_victim)))
+ 			malloc_printerr ("malloc(): unaligned fastbin chunk detected 3");
+ 		      if (SINGLE_THREAD_P)
+-			*fb = REVEAL_PTR (tc_victim->fd);
++			*fb = fastbin_next (av, tc_victim);
+ 		      else
+ 			{
+ 			  REMOVE_FB (fb, pp, tc_victim);
+ 			  if (__glibc_unlikely (tc_victim == NULL))
+ 			    break;
+ 			}
+-		      tcache_put (tc_victim, tc_idx);
++		      tc_victim = fastbin_ptr (tc_victim);
++		      tcache_put_impl (tc_victim, tc_idx, 1);
+ 		    }
+ 		}
+ #endif
+@@ -4531,7 +4672,8 @@
+ 	    LIBC_PROBE (memory_tcache_double_free, 2, e, tc_idx);
+ 	    for (tmp = tcache->entries[tc_idx];
+ 		 tmp;
+-		 tmp = REVEAL_PTR (tmp->next), ++cnt)
++		 tmp = tcache_next (tmp, tcache->counts[tc_idx] - cnt,
++                                    tcache->shift), ++cnt)
+ 	      {
+ 		if (cnt >= mp_.tcache_count)
+ 		  malloc_printerr ("free(): too many chunks detected in tcache");
+@@ -4596,29 +4738,29 @@
+     unsigned int idx = fastbin_index(size);
+     fb = &fastbin (av, idx);
+ 
+-    /* Atomically link P to its fastbin: P->FD = *FB; *FB = P;  */
+-    mchunkptr old = *fb, old2;
++    /* Publish the marked head and encode the previous head as is.
++       Recompute both on each CAS retry, including empty transitions.  */
++    mchunkptr old = *fb, old2, head;
+ 
+     if (SINGLE_THREAD_P)
+       {
+ 	/* Check that the top of the bin is not the record we are going to
+ 	   add (i.e., double free).  */
+-	if (__builtin_expect (old == p, 0))
++	if (__builtin_expect (fastbin_ptr (old) == p, 0))
+ 	  malloc_printerr ("double free or corruption (fasttop)");
+-	p->fd = PROTECT_PTR (&p->fd, old);
+-	*fb = p;
++	*fb = fastbin_link (av, p, old);
+       }
+     else
+       do
+ 	{
+ 	  /* Check that the top of the bin is not the record we are going to
+ 	     add (i.e., double free).  */
+-	  if (__builtin_expect (old == p, 0))
++	  if (__builtin_expect (fastbin_ptr (old) == p, 0))
+ 	    malloc_printerr ("double free or corruption (fasttop)");
+ 	  old2 = old;
+-	  p->fd = PROTECT_PTR (&p->fd, old);
++	  head = fastbin_link (av, p, old);
+ 	}
+-      while ((old = catomic_compare_and_exchange_val_rel (fb, p, old2))
++      while ((old = catomic_compare_and_exchange_val_rel (fb, head, old2))
+ 	     != old2);
+ 
+     /* Check that size of fastbin chunk at the top is the same as
+@@ -4626,7 +4768,8 @@
+        only if we have the lock, otherwise it might have already been
+        allocated again.  */
+     if (have_lock && old != NULL
+-	&& __builtin_expect (fastbin_index (chunksize (old)) != idx, 0))
++	&& __builtin_expect (fastbin_index (chunksize (fastbin_ptr (old)))
++                             != idx, 0))
+       malloc_printerr ("invalid fastbin entry (free)");
+   }
+ 
+@@ -4841,8 +4984,10 @@
+     p = atomic_exchange_acquire (fb, NULL);
+     if (p != 0) {
+       do {
++	mchunkptr raw = p;
++	p = fastbin_ptr (raw);
+ 	{
+-	  if (__glibc_unlikely (misaligned_chunk (p)))
++	  if (__glibc_unlikely (fastbin_misaligned (raw)))
+ 	    malloc_printerr ("malloc_consolidate(): "
+ 			     "unaligned fastbin chunk detected");
+ 
+@@ -4852,7 +4997,7 @@
+ 	}
+ 
+ 	check_inuse_chunk(av, p);
+-	nextp = REVEAL_PTR (p->fd);
++	nextp = fastbin_next (av, raw);
+ 
+ 	/* Slightly streamlined version of consolidation code in free() */
+ 	size = chunksize (p);
+@@ -5282,13 +5427,13 @@
+     {
+       for (p = fastbin (av, i);
+ 	   p != 0;
+-	   p = REVEAL_PTR (p->fd))
++	   p = fastbin_next (av, p))
+         {
+-	  if (__glibc_unlikely (misaligned_chunk (p)))
++	  if (__glibc_unlikely (fastbin_misaligned (p)))
+ 	    malloc_printerr ("int_mallinfo(): "
+ 			     "unaligned fastbin chunk detected");
+           ++nfastblocks;
+-          fastavail += chunksize (p);
++          fastavail += chunksize (fastbin_ptr (p));
+         }
+     }
+ 
+@@ -5866,15 +6011,15 @@
+ 	  if (p != NULL)
+ 	    {
+ 	      size_t nthissize = 0;
+-	      size_t thissize = chunksize (p);
++	      size_t thissize = chunksize (fastbin_ptr (p));
+ 
+ 	      while (p != NULL)
+ 		{
+-		  if (__glibc_unlikely (misaligned_chunk (p)))
++		  if (__glibc_unlikely (fastbin_misaligned (p)))
+ 		    malloc_printerr ("__malloc_info(): "
+ 				     "unaligned fastbin chunk detected");
+ 		  ++nthissize;
+-		  p = REVEAL_PTR (p->fd);
++		  p = fastbin_next (ar_ptr, p);
+ 		}
+ 
+ 	      fastavail += nthissize * thissize;

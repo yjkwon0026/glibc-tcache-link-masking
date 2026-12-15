@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.coverage
+*.gcda
+*.gcno
+*.gcov
+*.o
+/glibc-2.39/
+/glibc-2.39.tar.xz
+/build/
