@@ -59,6 +59,14 @@ Right-shifting by **26** and masking with `0xF` selects those four address bits.
 
 **ASLR alone cannot guarantee link integrity.** The 16 possible shifts include the original value of 12 and can repeat across caches or arenas. Larger shifts also let more link positions share a mask. XOR provides no authentication. Having 16 possible shifts does not establish a 1-in-16 upper bound on success in a single attempt.
 
+### Why protect fastbins as well as tcache?
+
+The fastbin extension keeps the patch in effect when a thread frees a burst of small chunks in the same size class. By default, each thread's tcache holds [seven chunks per size class](https://github.com/bminor/glibc/blob/glibc-2.39/malloc/malloc.c#L309-L313). Once that bin is full, [further eligible frees go to the arena's fastbin](https://github.com/bminor/glibc/blob/glibc-2.39/malloc/malloc.c#L4547-L4570). Fastbins have no corresponding count limit, so filling tcache alone does not send those chunks to the unsorted bin.
+
+On the tested x86-64 glibc 2.39 build, the [default fastbin limit](https://github.com/bminor/glibc/blob/glibc-2.39/malloc/malloc.c#L836-L838) is **`0x80` bytes of internal chunk size**. Setting `glibc.malloc.mxfast=160` raises it to the [maximum of `0xa0` bytes](https://github.com/bminor/glibc/blob/glibc-2.39/malloc/malloc.c#L1733-L1736). After [overhead and alignment](https://github.com/bminor/glibc/blob/glibc-2.39/malloc/malloc.c#L1314-L1317), the corresponding maximum `malloc` requests are `0x78` and `0x98` bytes, respectively.
+
+The patch covers links in both lists. Later, [`malloc_consolidate`](https://github.com/bminor/glibc/blob/glibc-2.39/malloc/malloc.c#L4871-L4899) can drain fastbins and place the resulting chunks in the unsorted bin or merge them into the top chunk. The patch does not protect unsorted-bin links.
+
 ### Why 16 shift values?
 
 Both tcache and fastbins use **16 shifts (12–27)**, the largest power-of-two range starting at 12 that keeps every shift count valid for a 32-bit left operand. The lower bound follows [glibc 2.39's 4 KiB page assumption](https://github.com/bminor/glibc/blob/glibc-2.39/malloc/malloc.c#L320-L331). [C11 §6.5.7, paragraph 3](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf#page=113) requires the shift count to be less than the width of the promoted left operand.
