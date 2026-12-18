@@ -5,6 +5,6 @@ __pycache__/
 *.gcno
 *.gcov
 *.o
-/glibc-2.39/
-/glibc-2.39.tar.xz
+/glibc-2.44/
+/glibc-2.44.tar.xz
 /build/

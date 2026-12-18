@@ -1,4 +1,3 @@
 * text=auto eol=lf
 *.csv -text
-security/proofs.pdf binary
 *.patch text eol=lf
