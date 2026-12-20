@@ -1,6 +1,6 @@
 # Hardened Tcache Safe-Linking for glibc 2.44
 
-A minimal-change [research patch](glibc-2.44-tcache-self-sentinel-cached-mask.patch) for 64-bit **glibc 2.44** that eliminates single-link address disclosure on both **terminal** and **non-terminal** tcache links across all 76 bins. It combines self-referential empty sentinels with a per-thread 52-bit SipHash-2-4 cached mask, preserving existing tcache struct offsets and hot-path functions with zero per-thread syscalls.
+This [research patch](glibc-2.44-tcache-self-sentinel-cached-mask.patch) for 64-bit **glibc 2.44** uses a self-referential sentinel in each of the 76 tcache bins and a per-thread 52-bit mask derived with SipHash-2-4. In the [recorded tests](#security-properties-and-limits), a single terminal link no longer exposed the position mask directly, and a single non-terminal link with a known offset no longer identified a unique address. The trade-off is weaker protection against link replay across 4 KiB regions within a thread.
 
 - **Target**: GNU libc 2.44 (`glibc-2.44.tar.xz`, SHA-256 `37f600f2bef3c5e8300147059568b2a2e40a7ad6ccc65ce942556d49429cc667`), modifying only `malloc/malloc.c` in portable C (no inline assembly).
 - **Performance**: **-0.13% overall median**, **+1.92% max** across 48 standalone 2-variant matched benchmark conditions vs stock glibc 2.44 (31 blocks × 2 rounds on Intel Core i5-13600K P-cores; **48/48 conditions ≤ 2.0%**; ~0% on single-chunk baselines `one`/`resident`).
@@ -14,7 +14,7 @@ A minimal-change [research patch](glibc-2.44-tcache-self-sentinel-cached-mask.pa
 
 Assume an application contains a use-after-free (UAF) vulnerability under the following conditions:
 
-- The attacker chooses allocation sizes and the order of `malloc` and `free` calls, predicts chunk order in each free list, and may know signed relative distances (`Δ`) between chunks.
+- The attacker chooses allocation sizes and the order of `malloc` and `free` calls, predicts chunk order in each free list, and may know signed relative distances (`Δ`) between chunks. The model does not assume control over exact chunk placement or guarantee any particular offset.
 - The UAF allows reads and writes to the payloads of multiple freed chunks **only while each chunk resides in tcache**.
 - Access begins at the link field (`e->next`) and ends immediately before the next physical chunk's `mchunk_prev_size` field; chunk headers, `tcache_perthread_struct`, arena state, process memory maps, and arbitrary addresses are not directly accessible.
 
@@ -26,9 +26,9 @@ In stock glibc 2.44 (where fastbins have been removed and Safe-Linking applies o
 E = (A >> 12) XOR B
 ```
 
-1. **Terminal links (`B = NULL`).** The stored word equals `A >> 12` directly, exposing the 36-bit heap page number without requiring any known offset.
-2. **Non-terminal links (`B = A + Δ`).** With a known signed offset `Δ = B - A`, both operands depend on the same unknown `A`. Because `A >> 12` clears bits `[46:35]`, top-down 12-bit slice inversion uniquely recovers both `A` and `B` (`cands = 1`).
-3. **Why a self-sentinel alone is insufficient under `A >> 12`.** Replacing `NULL` with `&tcache->entries[i]` removes the literal zero successor, but `tcache_perthread_struct` resides on the first heap page. For a terminal chunk on that same 4 KiB page, `A >> 12 == S >> 12` turns `E = (S >> 12) XOR S` into a bijection that blindly recovers the exact 47-bit `&tcache->entries[i]` and `A >> 12`; at +64 KiB it still leaks upper address bits blindly, and with known `Δ = S - A` it still uniquely recovers `A`. Replacing `A >> 12` with an independent per-thread random mask is therefore required.
+1. **Terminal links (`B = NULL`).** The stored word directly exposes `A >> 12`, the index of the 4 KiB region containing the link field. This requires no knowledge of relative distances.
+2. **Non-terminal links (`B = A + Δ`).** When the signed offset is known, the observation constrains the possible addresses. The stock N1 tests identified one correct address pair in each measured case. A smaller set of possible addresses still constitutes partial disclosure if several candidates remain.
+3. **Choice of mask.** A self-sentinel replaces the terminal `NULL` with the address of the bin head. Keeping the stock mask would still tie the encoding to the link field's address. The patch changes both the sentinel and the mask source.
 
 ---
 
@@ -52,22 +52,36 @@ The [patch](glibc-2.44-tcache-self-sentinel-cached-mask.patch) combines two mini
      # define REVEAL_PTR(ptr)  PROTECT_PTR (&ptr, ptr)
      #endif
      ```
-   - Every terminal link (small or large bin `i`) stores `E = M XOR &tcache->entries[i]` (hiding both the heap address and `M` itself), and every non-terminal link stores `E = M XOR B` (breaking self-referential inversion).
+   - For bin `i`, the sentinel address is `S = &tcache->entries[i]`. With the cached mask `M`, terminal links store `E = M XOR S` and non-terminal links store `E = M XOR B`.
    - In `tcache_thread_shutdown()`, because `tcache_set_disabled()` switches TLS `tcache` before draining `tcache_tmp`, entries are decoded using `tcache_tmp->link_mask`, and `tcache_tmp->link_mask` is explicitly cleared via `*(volatile uintptr_t *) &tcache_tmp->link_mask = 0;` before returning `tcache_tmp` to the arena.
 
 ---
 
 ## Security properties and limits
 
-Verified with [tests/eval_cached_mask.c](tests/eval_cached_mask.c) ([results/security_eval.log](results/security_eval.log)), assessing terminal and non-terminal links separately across both small (`0..63`) and large (`64..75`) bins and distinguishing partial disclosure from unique recovery (4-level paging x86-64, 47-bit canonical user space):
+### Mitigation rationale and trade-offs
+
+The [original Safe-Linking design](https://sourceware.org/pipermail/glibc-cvs/2020q1/069221.html) aims to prevent list tampering and assumes the attacker does not know the heap location. In the [threat model used here](#threat-model), reads of cached payloads can reduce that uncertainty. This gives the mitigation a confidentiality goal alongside the original integrity goal.
+
+The sentinel addresses direct disclosure at the end of the list. Changing the sentinel alone would leave non-terminal links unchanged. The per-thread mask addresses the known-offset case, at the cost of removing the link encoding's dependence on its storage location.
+
+Stock glibc distinguishes link locations at **4 KiB granularity**. Two link fields in the same aligned 4 KiB region share a position mask, even if they belong to different chunks. The patch shares a mask across the thread's entire tcache.
+
+The distinction matters when interpreting the replay test (I1b). That test compares the locations of **two link fields**. The offset `Δ` in the non-terminal disclosure test (N1) describes the distance from **one field to its successor**. Knowing that distance does not establish how often two accessible link fields share a region in real workloads.
+
+The single-link results show a confidentiality benefit in the tested cases. The multi-link results still show partial disclosure. These measurements establish neither zero information leakage nor an overall security ranking.
+
+### Recorded results
+
+The [evaluation](tests/eval_cached_mask.c) and [results](results/security_eval.log) cover x86-64 with four-level paging and a 47-bit user address space. The 36-bit region index describes that address model.
 
 | Case | Observation | Stock glibc 2.44 | Patched glibc 2.44 |
 | --- | --- | --- | --- |
-| **T1: Small terminal, blind, same 4 KiB page** | Single terminal `E0`, no offset | Leaks `A0 >> 12` directly (36 bits) | **0 bits leaked**; mask hidden (`E0 != M`) |
-| **T2: Small terminal, blind, +64 KiB page** | Single terminal `E1`, no offset | Leaks `A1 >> 12` directly (36 bits) | **0 bits leaked** |
-| **T_large: Large terminal (`64..75`), blind** | Single large terminal `E_L` (`tcache_max=2097152`) | Leaks `L0 >> 12` directly (36 bits) | **0 bits leaked**; mask hidden (`E_L != M`, `sent_diff=512`) |
-| **T3: Small terminal, known `Δ = S - A`** | Single terminal `E` + exact `Δ` | N/A (`S = NULL`; `A >> 12` leaked blindly in T1/T2) | **0 single-link recovery** (`4096/4096` canonical samples valid; `2^43` aligned candidates equiprobable) |
-| **N1: Non-terminal, known `Δ = B - A`** | Single non-terminal `E` + exact `Δ` | Unique recovery (`cands = 1`) | **0 single-link recovery** (`4096/4096` canonical samples valid; `2^43` aligned candidates equiprobable) |
+| **T1: Small terminal, blind, same 4 KiB page** | Single terminal `E0`, no offset | Leaks `A0 >> 12` directly (36 bits) | No direct disclosure of the position mask |
+| **T2: Small terminal, blind, +64 KiB page** | Single terminal `E1`, no offset | Leaks `A1 >> 12` directly (36 bits) | No direct disclosure of the position mask |
+| **T_large: Large terminal (`64..75`), blind** | Single large terminal `E_L` (`tcache_max=2097152`) | Leaks `L0 >> 12` directly (36 bits) | No direct disclosure of the position mask or cached mask |
+| **T3: Small terminal, known `Δ = S - A`** | Single terminal `E` + exact `Δ` | N/A (`S = NULL`; `A >> 12` leaked blindly in T1/T2) | No unique recovery among 4,096 sampled candidates (all compatible) |
+| **N1: Non-terminal, known `Δ = B - A`** | Single non-terminal `E` + exact `Δ` | Unique recovery (`cands = 1`) | No unique recovery among 4,096 sampled candidates (all compatible) |
 | **M1ab: Two-link XOR (same page vs +64 KiB)** | Actual UAF-read `E1 ^ E2` | Same-page cancels (`5/20` bits at `δ=0xb0`); cross-page does not cancel | Same-page (`5/20`) **and** cross-page (`+64 KiB`) cancel shared `M` |
 | **M1c: Multi-offset carry probing (16 MiB `brk` span)** | 29 UAF-read links up to `δ = 0x1013f10` | Cross-page XOR inconsistent (`cands = 0`; note N1 already uniquely recovers all 47 bits from 1 link) | **Partial disclosure only**: recovers `12/12` page bits `[23:12]`; `23` upper bits `[46:24]` remain unconstrained (**no unique recovery**) |
 | **I1a: Unmasked aligned overwrite** | 64 fresh threads injecting canonical aligned ptr | 64/64 rejected (`60 ABRT, 4 SEGV`) | **64/64 rejected** (`60 ABRT, 4 SEGV`; alignment `15/16` + non-canonical `[51:47]` `31/32` = `511/512`, plus unmapped fault) |
@@ -76,8 +90,8 @@ Verified with [tests/eval_cached_mask.c](tests/eval_cached_mask.c) ([results/sec
 
 ### Explicit limitations
 
-1. **Multi-link XOR correlation & heap-span carry probing (M1)**: Because all bins and pages in one thread share `tcache->link_mask`, XORing two UAF-read links from the same thread cancels `M` (`E1 ^ E2 = P1 ^ P2`). Under the threat model where an attacker chooses allocation sizes and knows relative distances, probing pairs across a contiguous heap span of `2^K` bytes reveals approximately `K - 12` page-number bits (`bits [K-1:12]`; measured live as `12/12` exact bits `[23:12]` across a 16 MiB `brk` span). Upper ASLR bits `[46:K]` remain unconstrained (partial disclosure without unique recovery).
-2. **Cross-page same-thread replay & terminal poisoning (I1b)**: Decoupling `M` from `pos >> 12` and relying on the self-sentinel without a `num_slots`-gated terminal check allows a UAF writer who already holds a valid encoded link from any page in the same thread to replay it into a terminal slot and redirect `entries[tc_idx]`.
+1. **Multi-link correlation (M1).** Links in one thread share a mask across bins and regions. In the 16 MiB experiment, multiple observations disclosed 12 page-number bits. The remaining 23 upper bits were unconstrained in that test, so the observations did not identify a unique address.
+2. **Cross-region replay (I1b).** Both builds allowed the tested same-region replay. Only the patched build allowed replay across 4 KiB regions within a thread. This is a loss of integrity protection for the tested terminal slot. The experiment does not quantify its impact on applications.
 3. **Existing-thread `fork()` inheritance**: Consistent with glibc's existing `tcache_key`, the forked thread inherits its existing `tcache->link_mask` so inherited tcache lists remain readable until thread exit; newly created worker threads in sibling forked children derive distinct masks via `tcache_link_seq` and vDSO `random_bits()`.
 
 ---
