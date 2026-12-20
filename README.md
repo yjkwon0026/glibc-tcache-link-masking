@@ -2,7 +2,7 @@
 
 **putonly** is an experimental patch for 64-bit GNU libc 2.44. It changes only `malloc/malloc.c`, giving each of the 76 tcache bins its own end marker and masking links between entries with a per-thread value.
 
-[Download the patch](glibc-2.44-putonly.patch) · [Design and limits](#design-and-limits) · [Performance](#performance) · [Test results](#test-results) · [Build and test locally](#build-and-test-locally)
+[Download the patch](glibc-2.44-putonly.patch) · [Threat model](#threat-model) · [Design and limits](#design-and-limits) · [Performance](#performance) · [Test results](#test-results) · [Build and test locally](#build-and-test-locally)
 
 On the tested x86-64 host, the four-slot tcache loop took **4.25–5.54% more time** than stock for 64 B, 512 B and 1 KiB requests at the default cache limit. Raising the limit to 2 MiB enabled two larger requests. Compared with stock at that limit, putonly took **4.21% less time at 2 KiB** and **5.31% less at 8 KiB**.
 
@@ -10,9 +10,20 @@ On the tested x86-64 host, the four-slot tcache loop took **4.25–5.54% more ti
 >
 > The tests cover allocator behavior and timing. They do not establish resistance to address disclosure or link tampering.
 
-## Design and limits
+## Threat model
 
-The threat model allows reads and writes to freed payloads only while the chunks are in tcache. It excludes chunk headers, allocator control structures and arbitrary process memory.
+ASLR initially hides absolute heap addresses. The goal is to limit what tcache links reveal about those addresses, even when the attacker knows relative distances between chunks.
+
+| Scope | Assumption |
+| --- | --- |
+| Allocation control | The attacker chooses allocation sizes and the order of `malloc` and `free` calls, and can predict chunk order in each free list. |
+| Multiple chunks | A use-after-free (UAF) bug lets the attacker read and write freed payloads in the same bin or across bins. **Each chunk is accessible through the UAF only while it is in tcache.** |
+| Payload boundaries | Access starts at the `next` field and stops immediately before the next physical chunk's `mchunk_prev_size` field. Both header words are excluded, even if a live allocation's usable size would include the first word. |
+| Excluded memory | The attacker has no direct access to chunk headers, tcache control structures, arena state, the process memory map or arbitrary addresses. |
+
+The model distinguishes partial address disclosure from unique address recovery. It treats terminal and nonterminal links separately.
+
+## Design and limits
 
 ### How links are stored
 
