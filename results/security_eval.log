@@ -1,43 +1,65 @@
-########## BUILD: stock (rc=0) ##########
+########## BUILD: stock (default, rc=0) ##########
 
 === SECURITY EVAL: stock ===
-ADDR A0=0x5555895ea340 A0n=0x5555895ea3c0 (same_page_tcache=0)
-ADDR A1=0x5555895fa450 A1n=0x5555895fa4e0 (delta_pages=16)
-RAW  E_term_same=0x00000005555895ea E_term_far=0x00000005555895fa
-RAW  E_nonterm_same=0x00005550dc0636aa E_nonterm_far=0x00005550dc0731aa
-SEC T1_term_same_blind: direct_pos_leak=1 blind_exact_S0=0 blind_exact_page=0 top_bits_match=1/48
-SEC T2_term_far_blind: direct_pos_leak=1 top_bits_match=1/48
-SEC T3_term_known_offset: same_cands=1 same_true=1 | far_cands=1 far_true=1
+ADDR A0=0x555578049340 A0n=0x5555780493c0 (sentinel=NULL)
+ADDR A1=0x555578059450 A1n=0x5555780594e0 (delta_pages=16)
+RAW  E_term_same=0x0000000555578049 E_term_far=0x0000000555578059
+RAW  E_nonterm_same=0x000055502d531309 E_nonterm_far=0x000055502d521409
+SEC T1_term_same_blind: direct_pos_leak=1 blind_exact_S0=0 blind_exact_page=0 top_bits_match=0/47
+SEC T2_term_far_blind: direct_pos_leak=1 top_bits_match=0/47
+SEC T3_term_known_offset: N/A (stock terminal successor is NULL; A>>12 already leaked blindly in T1/T2)
 SEC N1_nonterm_known_offset: same_cands=1 same_true=1 | far_cands=1 far_true=1
-SEC M1_two_link_xor: exact_cancel=0 (adj_delta=0xb0 adj_carry_bits_leaked=0/20, d0x20=0/20, d0x1000=0/20)
+SEC M1ab_two_link_xor: same_page_cancel=1 (delta=0xb0 carry_bits=5/20) | cross_page_cancel=0 (delta_pages=16)
+SEC M1c_span16MiB_carry_probe: probes=29 max_span=0x1013f10 consistent_cands=0 page_bits_23_12_recovered=0/12 (exact=0/12) upper_bits_46_24_unconstrained=23
 SEC I1a_unmasked_overwrite_64: abrt=60 segv=4 other_sig=0 escaped=0 (rejected=64/64)
-SEC I1b_terminal_replay: sig=0 exit=42 (replay_redirected=1)
+SEC I1b_terminal_replay: same_page_redirect=1 (sig=0 exit=42) | cross_page_redirect=0 (sig=0 exit=0)
 FUNC small_lifo_and_calloc: PASS
 FUNC memalign_head_mid_tail_miss: PASS
 FUNC double_free_and_false_key: PASS
 FUNC threads_shutdown_and_fork: PASS
+SANDBOX seccomp_post_init_getrandom_kill: PASS (sig=0 exit=0)
 OVERALL stock: PASS
 
-########## BUILD: patched (rc=0) ##########
+########## BUILD: stock (large tcache, rc=0) ##########
+
+=== LARGE-TCACHE EVAL (bins 64..75): stock ===
+RAW  L0=0x55557c9450c0 E_large_term=0x000000055557c945 E_large_nonterm=0x0000555029c39987
+SEC T_large_term_blind: direct_pos_leak=1
+FUNC large_tcache_sorted_calloc_align: PASS
+OVERALL large_sec stock: PASS
+
+########## BUILD: patched (default, rc=0) ##########
 
 === SECURITY EVAL: patched ===
-ADDR A0=0x555589473350 A0n=0x5555894733d0 (same_page_tcache=1)
-ADDR A1=0x555589483460 A1n=0x5555894834f0 (delta_pages=16)
-RAW  E_term_same=0x00054ae1f357805e E_term_far=0x00054ae1f3578046
-RAW  E_nonterm_same=0x00054ae1f3578206 E_nonterm_far=0x00054ae1f3588536
-WHITEBOX mask_same=0x51fb47a10b156 mask_const=1 mask_52bit=1 S1-S0=8 mask_hidden_in_term=1
-SEC T1_term_same_blind: direct_pos_leak=0 blind_exact_S0=0 blind_exact_page=0 top_bits_match=3/48
-SEC T2_term_far_blind: direct_pos_leak=0 top_bits_match=3/48
-SEC T3_term_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
-SEC N1_nonterm_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
-SEC M1_two_link_xor: exact_cancel=1 (adj_delta=0xb0 adj_carry_bits_leaked=5/20, d0x20=1/20, d0x1000=3/20)
+ADDR A0=0x555566fd6350 A0n=0x555566fd63d0 (same_page_tcache=1)
+ADDR A1=0x555566fe6460 A1n=0x555566fe64f0 (delta_pages=16)
+RAW  E_term_same=0x000a2d30d1fd2960 E_term_far=0x000a2d30d1fd2978
+RAW  E_nonterm_same=0x000a2d30d1fd2b38 E_nonterm_far=0x000a2d30d1fe2c08
+WHITEBOX mask_same=0xa7865b7004868 mask_const=1 mask_52bit=1 S1-S0=8 mask_hidden_in_term=1
+SEC T1_term_same_blind: direct_pos_leak=0 blind_exact_S0=0 blind_exact_page=0 top_bits_match=0/47
+SEC T2_term_far_blind: direct_pos_leak=0 top_bits_match=0/47
+SEC T3_term_known_offset: stock_sl_cands=0/0 cached_scheme_valid_cands=4096/4096,4096/4096
+SEC N1_nonterm_known_offset: stock_sl_cands=0/0 cached_scheme_valid_cands=4096/4096,4096/4096
+SEC M1ab_two_link_xor: same_page_cancel=1 (delta=0xb0 carry_bits=5/20) | cross_page_cancel=1 (delta_pages=16)
+SEC M1c_span16MiB_carry_probe: probes=29 max_span=0x1013f10 consistent_cands=1 page_bits_23_12_recovered=12/12 (exact=12/12) upper_bits_46_24_unconstrained=23
 SEC I1a_unmasked_overwrite_64: abrt=60 segv=4 other_sig=0 escaped=0 (rejected=64/64)
-SEC I1b_terminal_replay: sig=0 exit=42 (replay_redirected=1)
+SEC I1b_terminal_replay: same_page_redirect=1 (sig=0 exit=42) | cross_page_redirect=1 (sig=0 exit=42)
 FUNC small_lifo_and_calloc: PASS
 FUNC memalign_head_mid_tail_miss: PASS
 FUNC double_free_and_false_key: PASS
-MASK per_thread_distinct_52bit: PASS (t0=0xfd47905c1a883 t1=0x3aa8f1dafac65 t2=0x0ef61f920325a t3=0x6a1e0b2dc0439)
+MASK per_thread_distinct_52bit: PASS (t0=0xd6eba43e43ca6 t1=0x47b4ca65154de t2=0xe0832e694f811 t3=0xa922f1a782f8b)
+MASK recycled_thread_freshness_8: PASS (8/8 distinct)
+MASK prefork_sibling_worker_distinct_4: PASS (4/4 distinct)
 FUNC threads_shutdown_and_fork: PASS
+SANDBOX seccomp_post_init_getrandom_kill: PASS (sig=0 exit=0)
 OVERALL patched: PASS
+
+########## BUILD: patched (large tcache, rc=0) ##########
+
+=== LARGE-TCACHE EVAL (bins 64..75): patched ===
+RAW  L0=0x5555835cc0c0 E_large_term=0x0009ed60ce801c6f E_large_nonterm=0x0009ed60ce81df3f
+SEC T_large_term_blind: direct_pos_leak=0 mask_const=1 mask_leaked_in_large_term=0 sent_diff=512 (expected=512)
+FUNC large_tcache_sorted_calloc_align: PASS
+OVERALL large_sec patched: PASS
 
 TUNABLES patched: all 7 configs PASS
