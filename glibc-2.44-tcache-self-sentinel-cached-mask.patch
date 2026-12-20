@@ -1,0 +1,191 @@
+--- a/malloc/malloc.c
++++ b/malloc/malloc.c
+@@ -322,9 +322,15 @@
+    It assumes a minimum page size of 4096 bytes (12 bits).  Systems with
+    larger pages provide less entropy, although the pointer mangling
+    still works.  */
+-#define PROTECT_PTR(pos, ptr) \
++#if USE_TCACHE
++# define PROTECT_PTR(pos, ptr) \
++  ((__typeof (ptr)) (((uintptr_t) (ptr)) ^ tcache->link_mask))
++# define REVEAL_PTR(ptr)  PROTECT_PTR (&ptr, ptr)
++#else
++# define PROTECT_PTR(pos, ptr) \
+   ((__typeof (ptr)) ((((size_t) pos) >> 12) ^ ((size_t) ptr)))
+-#define REVEAL_PTR(ptr)  PROTECT_PTR (&ptr, ptr)
++# define REVEAL_PTR(ptr)  PROTECT_PTR (&ptr, ptr)
++#endif
+ 
+ /*
+   The REALLOC_ZERO_BYTES_FREES macro controls the behavior of realloc (p, 0)
+@@ -2721,17 +2727,33 @@
+ {
+   uint16_t num_slots[TCACHE_MAX_BINS];
+   tcache_entry *entries[TCACHE_MAX_BINS];
++  /* Append-only per-thread 52-bit link mask: preserves stock offsets of
++     num_slots (0x00) and entries (0x98) for legacy tooling/maintainability
++     and keeps the read-only mask off the frequently written num_slots line.  */
++  uintptr_t link_mask;
+ } tcache_perthread_struct;
+ 
+-static const union
++#define TCACHE_SELF_ENTRY(s, i) ((tcache_entry *) &(s).entries[i])
++#define TCACHE_SELF_8(s, base) \
++  TCACHE_SELF_ENTRY (s, (base) + 0), TCACHE_SELF_ENTRY (s, (base) + 1), \
++  TCACHE_SELF_ENTRY (s, (base) + 2), TCACHE_SELF_ENTRY (s, (base) + 3), \
++  TCACHE_SELF_ENTRY (s, (base) + 4), TCACHE_SELF_ENTRY (s, (base) + 5), \
++  TCACHE_SELF_ENTRY (s, (base) + 6), TCACHE_SELF_ENTRY (s, (base) + 7)
++#define TCACHE_SELF_64(s) \
++  TCACHE_SELF_8 (s, 0),  TCACHE_SELF_8 (s, 8),  \
++  TCACHE_SELF_8 (s, 16), TCACHE_SELF_8 (s, 24), \
++  TCACHE_SELF_8 (s, 32), TCACHE_SELF_8 (s, 40), \
++  TCACHE_SELF_8 (s, 48), TCACHE_SELF_8 (s, 56)
++
++static const struct
+ {
+   struct tcache_perthread_struct inactive;
+-  struct
+-  {
+-    char pad;
+-    struct tcache_perthread_struct disabled;
+-  };
+-} __tcache_dummy;
++  struct tcache_perthread_struct disabled;
++} __tcache_dummy =
++{
++  .inactive = { .entries = { TCACHE_SELF_64 (__tcache_dummy.inactive) } },
++  .disabled = { .entries = { TCACHE_SELF_64 (__tcache_dummy.disabled) } }
++};
+ 
+ /* TCACHE is never NULL; it's either "live" or points to one of the
+    above dummy entries.  The dummy entries are all zero so act like an
+@@ -2930,8 +2952,14 @@
+   if (nb < mp_.tcache_max_bytes)
+     {
+       size_t tc_idx = csize2tidx (nb);
++      tcache_entry *end;
+       if (__glibc_unlikely (tc_idx >= TCACHE_SMALL_BINS))
+-        tc_idx = large_csize2tidx (nb);
++	{
++	  tc_idx = large_csize2tidx (nb);
++	  end = NULL;
++	}
++      else
++	end = (tcache_entry *) &tcache->entries[tc_idx];
+ 
+       /* The tcache itself isn't encoded, but the chain is.  */
+       tcache_entry **tep = & tcache->entries[tc_idx];
+@@ -2939,7 +2967,7 @@
+       bool mangled = false;
+       size_t csize = 0;
+ 
+-      while (te != NULL
++      while (te != end
+ 	     && ((csize = chunksize (mem2chunk (te))) < nb
+ 		 || (csize == nb
+ 	             && !PTR_IS_ALIGNED (te, alignment))))
+@@ -2949,7 +2977,7 @@
+           mangled = true;
+         }
+ 
+-      if (te != NULL
++      if (te != end
+ 	  && csize == nb
+ 	  && PTR_IS_ALIGNED (te, alignment))
+ 	return tcache_get_n (tc_idx, tep, mangled);
+@@ -2966,9 +2994,12 @@
+   for (size_t tc_idx = 0; tc_idx < TCACHE_MAX_BINS; ++tc_idx)
+     {
+       size_t cnt = 0;
++      tcache_entry *end = tc_idx < TCACHE_SMALL_BINS
++			  ? (tcache_entry *) &tcache->entries[tc_idx]
++			  : NULL;
+       LIBC_PROBE (memory_tcache_double_free, 2, e, tc_idx);
+       for (tmp = tcache->entries[tc_idx];
+-	   tmp;
++	   tmp != end;
+ 	   tmp = REVEAL_PTR (tmp->next), ++cnt)
+ 	{
+ 	  if (cnt >= mp_.tcache_count)
+@@ -3003,21 +3034,49 @@
+      heap for coalescing.  */
+   for (i = 0; i < TCACHE_MAX_BINS; ++i)
+     {
+-      while (tcache_tmp->entries[i])
++      tcache_entry *end = i < TCACHE_SMALL_BINS
++			  ? (tcache_entry *) &tcache_tmp->entries[i]
++			  : NULL;
++      while (tcache_tmp->entries[i] != end)
+ 	{
+ 	  tcache_entry *e = tcache_tmp->entries[i];
+ 	  if (__glibc_unlikely (misaligned_mem (e)))
+ 	    malloc_printerr ("tcache_thread_shutdown(): "
+ 			     "unaligned tcache chunk detected");
+-	  tcache_tmp->entries[i] = REVEAL_PTR (e->next);
++	  tcache_tmp->entries[i] = (tcache_entry *) ((uintptr_t) e->next ^ tcache_tmp->link_mask);
+ 	  e->key = 0;
+ 	  p = mem2chunk (e);
+ 	  _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
+ 	}
+     }
+ 
++  /* Explicitly wipe link_mask before returning tcache_tmp to the arena.
++     When link_mask is appended at the tail of tcache_perthread_struct,
++     _int_free_chunk's fd/bk writes at offset 0 do not overwrite it.  */
++  *(volatile uintptr_t *) &tcache_tmp->link_mask = 0;
+   p = mem2chunk (tcache_tmp);
+   _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
++}
++
++/* Generate a non-zero 52-bit random mask once per tcache initialization.  */
++static uintptr_t
++tcache_generate_link_mask (void)
++{
++#if __WORDSIZE != 64
++# error "The 52-bit cached tcache mask requires 64-bit pointers"
++#endif
++  uint64_t mask = 0;
++  if (__getrandom_nocancel_nostatus_direct (&mask, sizeof (mask),
++					    GRND_NONBLOCK)
++      != sizeof (mask))
++    mask = 0;
++  mask &= UINT64_C (0x000fffffffffffff);
++  while (__glibc_unlikely (mask == 0))
++    {
++      mask = random_bits ();
++      mask = ((mask << 32) | random_bits ()) & UINT64_C (0x000fffffffffffff);
++    }
++  return (uintptr_t) mask;
+ }
+ 
+ /* Initialize tcache.  In the rare case there isn't any memory available,
+@@ -3045,8 +3104,11 @@
+   else
+     {
+       memset (tcache, 0, bytes);
++      tcache->link_mask = tcache_generate_link_mask ();
+       for (int i = 0; i < TCACHE_MAX_BINS; i++)
+ 	tcache->num_slots[i] = mp_.tcache_count;
++      for (int i = 0; i < TCACHE_SMALL_BINS; i++)
++	tcache->entries[i] = (tcache_entry *) &tcache->entries[i];
+     }
+ }
+ 
+@@ -3108,7 +3170,7 @@
+ 
+       if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
+         {
+-	  if (tcache->entries[tc_idx] != NULL)
++	  if (tcache->entries[tc_idx] != (tcache_entry *) &tcache->entries[tc_idx])
+ 	    return tcache_get (tc_idx);
+ 	}
+       else
+@@ -3530,7 +3592,7 @@
+ 
+       if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
+ 	{
+-	  if (tcache->entries[tc_idx] != NULL)
++	  if (tcache->entries[tc_idx] != (tcache_entry *) &tcache->entries[tc_idx])
+ 	    return clear_memory (tcache_get (tc_idx), tidx2usize (tc_idx));
+ 	}
+       else
