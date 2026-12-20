@@ -1,7 +1,7 @@
-/* Functional and security evaluation for glibc 2.44 b1_self_sentinel +
- * per-thread 52-bit cached mask variants.
+/* Functional and security evaluation for glibc 2.44 self-sentinel small
+ * tcache with a per-thread 52-bit cached link mask.
  *
- * Threat model (AGENTS.md):
+ * Threat model:
  * - Attacker chooses allocation sizes/order, may know relative distances,
  *   and has UAF read/write over freed chunk payloads only while in tcache.
  * - Assesses terminal links and non-terminal links separately, and
@@ -797,17 +797,21 @@ main (int argc, char **argv)
       run_tunable_smoke ();
       return 0;
     }
-  const char *variant = argc > 1 ? argv[1] : "unknown";
-  bool is_cached_mask = (strncmp (variant, "c", 1) == 0);
-  bool is_b1 = is_cached_mask || (strcmp (variant, "b1_self_sentinel") == 0);
+  const char *mode = argc > 1 ? argv[1] : "patched";
+  if (strcmp (mode, "patched") != 0 && strcmp (mode, "stock") != 0)
+    {
+      fprintf (stderr, "Usage: %s [patched|stock|--smoke]\n", argv[0]);
+      return 2;
+    }
+  bool is_patched = (strcmp (mode, "patched") == 0);
 
   /* Run security evaluation FIRST on a clean heap so a0 shares page 0 with
      tcache_perthread_struct and a1 sits +64 KiB away after pad.  */
-  run_security_eval (variant, is_cached_mask, is_b1);
+  run_security_eval (mode, is_patched, is_patched);
   test_small_lifo_and_calloc ();
   test_memalign_head_mid_tail_miss ();
   test_double_free_and_false_key ();
-  test_threads_and_fork (is_cached_mask);
-  printf ("OVERALL %s: PASS\n", variant);
+  test_threads_and_fork (is_patched);
+  printf ("OVERALL %s: PASS\n", mode);
   return 0;
 }

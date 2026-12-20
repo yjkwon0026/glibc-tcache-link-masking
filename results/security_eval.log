@@ -1,11 +1,10 @@
-
-########## VARIANT: stock (rc=0) ##########
+########## BUILD: stock (rc=0) ##########
 
 === SECURITY EVAL: stock ===
-ADDR A0=0x55558ef33340 A0n=0x55558ef333c0 (same_page_tcache=0)
-ADDR A1=0x55558ef43450 A1n=0x55558ef434e0 (delta_pages=16)
-RAW  E_term_same=0x000000055558ef33 E_term_far=0x000000055558ef43
-RAW  E_nonterm_same=0x00005550dbabdc73 E_nonterm_far=0x00005550dbacdb13
+ADDR A0=0x5555895ea340 A0n=0x5555895ea3c0 (same_page_tcache=0)
+ADDR A1=0x5555895fa450 A1n=0x5555895fa4e0 (delta_pages=16)
+RAW  E_term_same=0x00000005555895ea E_term_far=0x00000005555895fa
+RAW  E_nonterm_same=0x00005550dc0636aa E_nonterm_far=0x00005550dc0731aa
 SEC T1_term_same_blind: direct_pos_leak=1 blind_exact_S0=0 blind_exact_page=0 top_bits_match=1/48
 SEC T2_term_far_blind: direct_pos_leak=1 top_bits_match=1/48
 SEC T3_term_known_offset: same_cands=1 same_true=1 | far_cands=1 far_true=1
@@ -19,142 +18,26 @@ FUNC double_free_and_false_key: PASS
 FUNC threads_shutdown_and_fork: PASS
 OVERALL stock: PASS
 
-########## VARIANT: b1_self_sentinel (rc=0) ##########
+########## BUILD: patched (rc=0) ##########
 
-=== SECURITY EVAL: b1_self_sentinel ===
-ADDR A0=0x5555698e7340 A0n=0x5555698e73c0 (same_page_tcache=1)
-ADDR A1=0x5555698f7450 A1n=0x5555698f74e0 (delta_pages=16)
-RAW  E_term_same=0x000055503cd8e9ef E_term_far=0x000055503cd8e9e7
-RAW  E_nonterm_same=0x000055503cd8eba7 E_nonterm_far=0x000055503cd9eca7
-SEC T1_term_same_blind: direct_pos_leak=0 blind_exact_S0=1 blind_exact_page=1 top_bits_match=38/48
-SEC T2_term_far_blind: direct_pos_leak=0 top_bits_match=31/48
-SEC T3_term_known_offset: same_cands=1 same_true=1 | far_cands=1 far_true=1
-SEC N1_nonterm_known_offset: same_cands=1 same_true=1 | far_cands=1 far_true=1
-SEC M1_two_link_xor: exact_cancel=0 (adj_delta=0xb0 adj_carry_bits_leaked=0/20, d0x20=0/20, d0x1000=0/20)
+=== SECURITY EVAL: patched ===
+ADDR A0=0x555589473350 A0n=0x5555894733d0 (same_page_tcache=1)
+ADDR A1=0x555589483460 A1n=0x5555894834f0 (delta_pages=16)
+RAW  E_term_same=0x00054ae1f357805e E_term_far=0x00054ae1f3578046
+RAW  E_nonterm_same=0x00054ae1f3578206 E_nonterm_far=0x00054ae1f3588536
+WHITEBOX mask_same=0x51fb47a10b156 mask_const=1 mask_52bit=1 S1-S0=8 mask_hidden_in_term=1
+SEC T1_term_same_blind: direct_pos_leak=0 blind_exact_S0=0 blind_exact_page=0 top_bits_match=3/48
+SEC T2_term_far_blind: direct_pos_leak=0 top_bits_match=3/48
+SEC T3_term_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
+SEC N1_nonterm_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
+SEC M1_two_link_xor: exact_cancel=1 (adj_delta=0xb0 adj_carry_bits_leaked=5/20, d0x20=1/20, d0x1000=3/20)
 SEC I1a_unmasked_overwrite_64: abrt=60 segv=4 other_sig=0 escaped=0 (rejected=64/64)
 SEC I1b_terminal_replay: sig=0 exit=42 (replay_redirected=1)
 FUNC small_lifo_and_calloc: PASS
 FUNC memalign_head_mid_tail_miss: PASS
 FUNC double_free_and_false_key: PASS
+MASK per_thread_distinct_52bit: PASS (t0=0xfd47905c1a883 t1=0x3aa8f1dafac65 t2=0x0ef61f920325a t3=0x6a1e0b2dc0439)
 FUNC threads_shutdown_and_fork: PASS
-OVERALL b1_self_sentinel: PASS
+OVERALL patched: PASS
 
-########## VARIANT: c1_head_plain (rc=0) ##########
-
-=== SECURITY EVAL: c1_head_plain ===
-ADDR A0=0x555588aa7350 A0n=0x555588aa73d0 (same_page_tcache=1)
-ADDR A1=0x555588ab7460 A1n=0x555588ab74f0 (delta_pages=16)
-RAW  E_term_same=0x000e2d31936b7ff4 E_term_far=0x000e2d31936b7ffc
-RAW  E_nonterm_same=0x000e2d31936b7db4 E_nonterm_far=0x000e2d31936a7a84
-WHITEBOX mask_same=0xe78641bc10ee4 mask_const=1 mask_52bit=1 S1-S0=8 mask_hidden_in_term=1
-SEC T1_term_same_blind: direct_pos_leak=0 blind_exact_S0=0 blind_exact_page=0 top_bits_match=1/48
-SEC T2_term_far_blind: direct_pos_leak=0 top_bits_match=1/48
-SEC T3_term_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
-SEC N1_nonterm_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
-SEC M1_two_link_xor: exact_cancel=1 (adj_delta=0xb0 adj_carry_bits_leaked=5/20, d0x20=1/20, d0x1000=4/20)
-SEC I1a_unmasked_overwrite_64: abrt=63 segv=1 other_sig=0 escaped=0 (rejected=64/64)
-SEC I1b_terminal_replay: sig=0 exit=42 (replay_redirected=1)
-FUNC small_lifo_and_calloc: PASS
-FUNC memalign_head_mid_tail_miss: PASS
-FUNC double_free_and_false_key: PASS
-MASK per_thread_distinct_52bit: PASS (t0=0x9029f68e0c0ff t1=0xb20fc74b6fe31 t2=0xc687ad0669ab1 t3=0xf375067048a90)
-FUNC threads_shutdown_and_fork: PASS
-OVERALL c1_head_plain: PASS
-
-########## VARIANT: c2_head_maskfirst (rc=0) ##########
-
-=== SECURITY EVAL: c2_head_maskfirst ===
-ADDR A0=0x55555ec43350 A0n=0x55555ec433d0 (same_page_tcache=1)
-ADDR A1=0x55555ec53460 A1n=0x55555ec534f0 (delta_pages=16)
-RAW  E_term_same=0x000d1a9f48d85c8b E_term_far=0x000d1a9f48d85c83
-RAW  E_nonterm_same=0x000d1a9f48d85ecb E_nonterm_far=0x000d1a9f48d959fb
-WHITEBOX mask_same=0xd4fca161c6d9b mask_const=1 mask_52bit=1 S1-S0=8 mask_hidden_in_term=1
-SEC T1_term_same_blind: direct_pos_leak=0 blind_exact_S0=0 blind_exact_page=0 top_bits_match=1/48
-SEC T2_term_far_blind: direct_pos_leak=0 top_bits_match=1/48
-SEC T3_term_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
-SEC N1_nonterm_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
-SEC M1_two_link_xor: exact_cancel=1 (adj_delta=0xb0 adj_carry_bits_leaked=5/20, d0x20=1/20, d0x1000=3/20)
-SEC I1a_unmasked_overwrite_64: abrt=62 segv=2 other_sig=0 escaped=0 (rejected=64/64)
-SEC I1b_terminal_replay: sig=0 exit=42 (replay_redirected=1)
-FUNC small_lifo_and_calloc: PASS
-FUNC memalign_head_mid_tail_miss: PASS
-FUNC double_free_and_false_key: PASS
-MASK per_thread_distinct_52bit: PASS (t0=0xc0612e3c458e1 t1=0x11d672fa1d3ba t2=0xc04bb308c9851 t3=0x509cbe6ef4c9b)
-FUNC threads_shutdown_and_fork: PASS
-OVERALL c2_head_maskfirst: PASS
-
-########## VARIANT: c3_tail_plain (rc=0) ##########
-
-=== SECURITY EVAL: c3_tail_plain ===
-ADDR A0=0x55559111b350 A0n=0x55559111b3d0 (same_page_tcache=1)
-ADDR A1=0x55559112b460 A1n=0x55559112b4f0 (delta_pages=16)
-RAW  E_term_same=0x000483a8ff18d4bf E_term_far=0x000483a8ff18d4a7
-RAW  E_nonterm_same=0x000483a8ff18d6e7 E_nonterm_far=0x000483a8ff1bd1d7
-WHITEBOX mask_same=0x4d6fd6e0965b7 mask_const=1 mask_52bit=1 S1-S0=8 mask_hidden_in_term=1
-SEC T1_term_same_blind: direct_pos_leak=0 blind_exact_S0=0 blind_exact_page=0 top_bits_match=0/48
-SEC T2_term_far_blind: direct_pos_leak=0 top_bits_match=0/48
-SEC T3_term_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
-SEC N1_nonterm_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
-SEC M1_two_link_xor: exact_cancel=1 (adj_delta=0xb0 adj_carry_bits_leaked=5/20, d0x20=1/20, d0x1000=3/20)
-SEC I1a_unmasked_overwrite_64: abrt=62 segv=2 other_sig=0 escaped=0 (rejected=64/64)
-SEC I1b_terminal_replay: sig=0 exit=42 (replay_redirected=1)
-FUNC small_lifo_and_calloc: PASS
-FUNC memalign_head_mid_tail_miss: PASS
-FUNC double_free_and_false_key: PASS
-MASK per_thread_distinct_52bit: PASS (t0=0xfebab6536b7ef t1=0x2cd680a9c3107 t2=0x9e073a57f26b6 t3=0x6bfb32e0c2d1a)
-FUNC threads_shutdown_and_fork: PASS
-OVERALL c3_tail_plain: PASS
-
-########## VARIANT: c4_tail_maskfirst (rc=0) ##########
-
-=== SECURITY EVAL: c4_tail_maskfirst ===
-ADDR A0=0x55556d024350 A0n=0x55556d0243d0 (same_page_tcache=1)
-ADDR A1=0x55556d034460 A1n=0x55556d0344f0 (delta_pages=16)
-RAW  E_term_same=0x00088cbecc8407a2 E_term_far=0x00088cbecc8407ba
-RAW  E_nonterm_same=0x00088cbecc8405fa E_nonterm_far=0x00088cbecc8502ca
-WHITEBOX mask_same=0x8d9eba18646aa mask_const=1 mask_52bit=1 S1-S0=8 mask_hidden_in_term=1
-SEC T1_term_same_blind: direct_pos_leak=0 blind_exact_S0=0 blind_exact_page=0 top_bits_match=0/48
-SEC T2_term_far_blind: direct_pos_leak=0 top_bits_match=0/48
-SEC T3_term_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
-SEC N1_nonterm_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
-SEC M1_two_link_xor: exact_cancel=1 (adj_delta=0xb0 adj_carry_bits_leaked=5/20, d0x20=1/20, d0x1000=1/20)
-SEC I1a_unmasked_overwrite_64: abrt=62 segv=2 other_sig=0 escaped=0 (rejected=64/64)
-SEC I1b_terminal_replay: sig=0 exit=42 (replay_redirected=1)
-FUNC small_lifo_and_calloc: PASS
-FUNC memalign_head_mid_tail_miss: PASS
-FUNC double_free_and_false_key: PASS
-MASK per_thread_distinct_52bit: PASS (t0=0xcca15c126801b t1=0x80f8eb788edf7 t2=0x21333c232ed03 t3=0x8052312631a5a)
-FUNC threads_shutdown_and_fork: PASS
-OVERALL c4_tail_maskfirst: PASS
-
-########## VARIANT: c5_tls_plain (rc=0) ##########
-
-=== SECURITY EVAL: c5_tls_plain ===
-ADDR A0=0x55558de96340 A0n=0x55558de963c0 (same_page_tcache=1)
-ADDR A1=0x55558dea6450 A1n=0x55558dea64e0 (delta_pages=16)
-RAW  E_term_same=0x000dffe36e5d27d6 E_term_far=0x000dffe36e5d27ce
-RAW  E_nonterm_same=0x000dffe36e5d259e E_nonterm_far=0x000dffe36e5e228e
-WHITEBOX mask_same=0xdaab6e3b446de mask_const=1 mask_52bit=1 S1-S0=8 mask_hidden_in_term=1
-SEC T1_term_same_blind: direct_pos_leak=0 blind_exact_S0=0 blind_exact_page=0 top_bits_match=0/48
-SEC T2_term_far_blind: direct_pos_leak=0 top_bits_match=0/48
-SEC T3_term_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
-SEC N1_nonterm_known_offset: same_cands=0 same_true=0 | far_cands=0 far_true=0
-SEC M1_two_link_xor: exact_cancel=1 (adj_delta=0xb0 adj_carry_bits_leaked=5/20, d0x20=1/20, d0x1000=1/20)
-SEC I1a_unmasked_overwrite_64: abrt=63 segv=1 other_sig=0 escaped=0 (rejected=64/64)
-SEC I1b_terminal_replay: sig=0 exit=42 (replay_redirected=1)
-FUNC small_lifo_and_calloc: PASS
-FUNC memalign_head_mid_tail_miss: PASS
-FUNC double_free_and_false_key: PASS
-MASK per_thread_distinct_52bit: PASS (t0=0xd31738416e78c t1=0xb068b82c61eee t2=0x691477b9435e7 t3=0x0f63e0a8be5f8)
-FUNC threads_shutdown_and_fork: PASS
-OVERALL c5_tls_plain: PASS
-
-TUNABLES c1_head_plain: all 7 configs PASS
-
-TUNABLES c2_head_maskfirst: all 7 configs PASS
-
-TUNABLES c3_tail_plain: all 7 configs PASS
-
-TUNABLES c4_tail_maskfirst: all 7 configs PASS
-
-TUNABLES c5_tls_plain: all 7 configs PASS
+TUNABLES patched: all 7 configs PASS
