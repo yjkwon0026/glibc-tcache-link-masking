@@ -1,10 +1,10 @@
 # Tcache self-sentinels for glibc 2.44
 
-**putonly** is an experimental patch for 64-bit GNU libc 2.44. It changes only `malloc/malloc.c`, giving each of the 76 tcache bins its own end marker and masking links between entries with a per-thread value.
+This experimental patch is for 64-bit GNU libc 2.44. It changes only `malloc/malloc.c`, giving each of the 76 tcache bins its own end marker and masking links between entries with a per-thread value.
 
-[Download the patch](glibc-2.44-putonly.patch) · [Threat model](#threat-model) · [Safe-Linking limits](#limits-of-stock-safe-linking) · [Design and limits](#design-and-limits) · [Performance](#performance) · [Test results](#test-results) · [Build and test locally](#build-and-test-locally)
+[Download the patch](glibc-2.44-tcache-self-sentinels.patch) · [Threat model](#threat-model) · [Safe-Linking limits](#limits-of-stock-safe-linking) · [Design and limits](#design-and-limits) · [Performance](#performance) · [Test results](#test-results) · [Build and test locally](#build-and-test-locally)
 
-On the tested x86-64 host, the four-slot tcache loop took **4.25–5.54% more time** than stock for 64 B, 512 B and 1 KiB requests at the default cache limit. Raising the limit to 2 MiB enabled two larger requests. Compared with stock at that limit, putonly took **4.21% less time at 2 KiB** and **5.31% less at 8 KiB**.
+On the tested x86-64 host, the four-slot tcache loop took **4.99–7.57% more time** than stock at the default cache limit. With the limit raised to 2 MiB, the same loop took **1.15% more time at 2 KiB** and **2.91% more at 8 KiB**. Both large requests exceed the default limit.
 
 > **Security scope**
 >
@@ -33,22 +33,10 @@ Under the threat model above, the first chunk's absolute address is initially un
 
 ## Design and limits
 
-### How links are stored
-
 - **Terminal links** encode the bin's own head slot as a sentinel in place of a null successor. An empty bin points to that same slot.
 - **Nonterminal links** use a thread-specific mask independent of the link position. The design does not bind a stored link to its location or authenticate it. Reuse of the mask within a thread is an integrity limitation.
 
-Initialization derives a 52-bit mask with SipHash-2-4 and stores a copy in thread-local storage (TLS) for head insertion. Both copies are cleared after the cache drains. Compared with stock, the measured build adds 8 bytes of TLS and 1,088 bytes of executable code in `.text`.
-
-### Large-bin insertion
-
-The name **putonly** refers to the insertion optimization. Lookup still follows the existing sorted list.
-
-- If the bin is empty or the new chunk is no larger than the head, insertion goes directly to the head.
-- Otherwise, insertion walks the list to find the correct position.
-- Equal-size chunks retain last-in, first-out ordering.
-
-An empty GNU assembly constraint keeps the head address in a register on the tested compiler.
+Initialization derives a 52-bit mask with SipHash-2-4 and stores a copy in thread-local storage (TLS) for head insertion. Both copies are cleared after the cache drains. The patch keeps glibc’s existing large-bin insertion routine. Compared with stock, the measured build adds 8 bytes of TLS and 1,088 bytes of executable code in `.text`.
 
 ## Performance
 
@@ -60,45 +48,45 @@ The tables show the **median change in time** against stock glibc 2.44. **Negati
 
 | Request | Cache limit | One slot | Four slots |
 | --- | --- | ---: | ---: |
-| 64 B | Default | −1.04% | +4.55% |
-| 512 B | Default | −1.18% | +4.25% |
-| 1 KiB | Default | −1.17% | +5.54% |
-| 2 KiB | 2 MiB | −7.64% | −4.21% |
-| 8 KiB | 2 MiB | −7.24% | −5.31% |
+| 64 B | Default | −0.62% | +7.57% |
+| 512 B | Default | −1.20% | +4.99% |
+| 1 KiB | Default | −1.18% | +6.71% |
+| 2 KiB | 2 MiB | +6.88% | +1.15% |
+| 8 KiB | 2 MiB | +6.59% | +2.91% |
 
-At 2 KiB and 8 KiB, putonly was faster in all eight pairs for each loop. These fixed-size requests tell us little about the cost of traversing a list of different sizes.
+At the default limit, the one-slot medians fell by 0.62–1.20%. At 2 KiB and 8 KiB, the medians rose for both loops. These fixed-size requests tell us little about the cost of traversing a list of different sizes.
 
 ### Batch allocations · `bench-malloc-simple`
 
-Each allocation requested 16 B with default tunables. Median changes ranged from −2.64% to +0.27% across the three arena modes.
+Each allocation requested 16 B with default tunables. Median changes ranged from −2.46% to +0.32% across the three arena modes.
 
 | Allocations per batch | Main arena (single-threaded) | Main arena (multithreaded) | Thread arena |
 | ---: | ---: | ---: | ---: |
-| 25 | −2.64% | −0.19% | −0.21% |
-| 100 | −0.35% | −0.70% | −0.22% |
-| 400 | +0.27% | −0.06% | −0.11% |
-| 1,600 | −0.19% | +0.22% | −0.23% |
+| 25 | −2.46% | −0.11% | −0.29% |
+| 100 | −0.64% | −0.52% | −0.24% |
+| 400 | +0.32% | −0.03% | −0.13% |
+| 1,600 | −0.36% | +0.27% | −0.13% |
 
 ### Time per iteration · `bench-malloc-thread`
 
 | Threads | Default limit | 2 MiB limit |
 | ---: | ---: | ---: |
-| 1 | −1.81% | −1.74% |
-| 4 | −2.34% | −1.50% |
+| 1 | −1.98% | −1.87% |
+| 4 | −2.09% | −1.48% |
 
 ### Measurement conditions
 
-The three unmodified glibc 2.44 drivers ran on one host. For each matched pair, we calculated `100 × (putonly time / stock time − 1)` and then took the median across pairs.
+The three unmodified glibc 2.44 drivers ran on one host. For each matched pair, we calculated `100 × (patched time / stock time − 1)` and then took the median across pairs.
 
-CPU frequency and background activity varied. The 512 B four-slot results ranged from −4.02% to +93.76% across pairs. We kept every observation. Small differences may not reproduce on other systems.
+CPU frequency and background activity varied. The 2 KiB four-slot results ranged from −1.45% to +124.94% across pairs. We kept every observation. Small differences may not reproduce on other systems.
 
 <details>
 <summary>Host, build settings and run order</summary>
 
 - **Host** — Intel Core i5-13600K, Linux 7.0.0-48-generic x86-64, powersave governor.
 - **Toolchain** — GCC 15.2.0 and GNU ld 2.46. Both builds used the [configuration below](#build-and-test-locally) and their own loader and libc.
-- **Tcache, batch and one-thread runs** — Two rounds on CPUs 10, 4, 6 and 8 yielded eight pairs per setting. We matched stock and putonly runs from a four-build rotation by CPU, round and arguments.
-- **Four-thread runs** — Stock and putonly ran serially on CPUs 2, 4, 6 and 8 in six matched blocks per setting. Each build ran first three times.
+- **Tcache, batch and one-thread runs** — Two rounds on CPUs 10, 4, 6 and 8 yielded eight pairs per setting. We matched stock and patched runs from a four-build rotation by CPU, round and arguments.
+- **Four-thread runs** — The stock and patched builds ran serially on CPUs 2, 4, 6 and 8 in six matched blocks per setting. Each build ran first three times.
 
 </details>
 
@@ -122,7 +110,7 @@ The patch requires 64-bit pointers. Place a fresh GNU libc 2.44 release archive 
 ```sh
 echo '37f600f2bef3c5e8300147059568b2a2e40a7ad6ccc65ce942556d49429cc667  glibc-2.44.tar.xz' | sha256sum --check
 tar -xf glibc-2.44.tar.xz
-patch --batch --fuzz=0 -p1 -d glibc-2.44 < glibc-2.44-putonly.patch
+patch --batch --fuzz=0 -p1 -d glibc-2.44 < glibc-2.44-tcache-self-sentinels.patch
 ```
 
 ### 2. Build glibc in a separate directory

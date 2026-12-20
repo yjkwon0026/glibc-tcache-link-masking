@@ -148,42 +148,7 @@
           && __glibc_unlikely (chunksize (mem2chunk (te)) < nb))
      {
        tep = & (te->next);
-@@ -2900,12 +2952,28 @@
- static __always_inline void
- tcache_put_large (mchunkptr chunk, size_t tc_idx)
- {
--  tcache_entry **entry;
--  bool mangled = false;
--  tcache_entry *te;
--  entry = tcache_location_large (chunksize (chunk), tc_idx, &mangled, &te);
--
--  return tcache_put_n (chunk, tc_idx, entry, mangled);
-+  tcache_entry **head = &(tcache->entries[tc_idx]);
-+  __asm__ ("" : "+r" (head));
-+  tcache_entry *te = *head;
-+  size_t nb = chunksize (chunk);
-+
-+  if (te == (tcache_entry *) head
-+      || __glibc_likely (chunksize (mem2chunk (te)) >= nb))
-+    {
-+      tcache_put_n (chunk, tc_idx, head, false);
-+      return;
-+    }
-+
-+  tcache_entry **tep;
-+  do
-+    {
-+      tep = &(te->next);
-+      te = REVEAL_PTR (te->next);
-+    }
-+  while (te != (tcache_entry *) head
-+	 && __glibc_unlikely (chunksize (mem2chunk (te)) < nb));
-+
-+  tcache_put_n (chunk, tc_idx, tep, true);
- }
- 
- static __always_inline void *
-@@ -2916,7 +2984,8 @@
+@@ -2916,7 +2968,8 @@
    tcache_entry *te;
    entry = tcache_location_large (nb, tc_idx, &mangled, &te);
  
@@ -193,7 +158,7 @@
      return NULL;
  
    return tcache_get_n (tc_idx, entry, mangled);
-@@ -2935,11 +3004,12 @@
+@@ -2935,11 +2988,12 @@
  
        /* The tcache itself isn't encoded, but the chain is.  */
        tcache_entry **tep = & tcache->entries[tc_idx];
@@ -207,7 +172,7 @@
  	     && ((csize = chunksize (mem2chunk (te))) < nb
  		 || (csize == nb
  	             && !PTR_IS_ALIGNED (te, alignment))))
-@@ -2949,7 +3019,7 @@
+@@ -2949,7 +3003,7 @@
            mangled = true;
          }
  
@@ -216,7 +181,7 @@
  	  && csize == nb
  	  && PTR_IS_ALIGNED (te, alignment))
  	return tcache_get_n (tc_idx, tep, mangled);
-@@ -2966,9 +3036,10 @@
+@@ -2966,9 +3020,10 @@
    for (size_t tc_idx = 0; tc_idx < TCACHE_MAX_BINS; ++tc_idx)
      {
        size_t cnt = 0;
@@ -228,7 +193,7 @@
  	   tmp = REVEAL_PTR (tmp->next), ++cnt)
  	{
  	  if (cnt >= mp_.tcache_count)
-@@ -3003,21 +3074,98 @@
+@@ -3003,21 +3058,98 @@
       heap for coalescing.  */
    for (i = 0; i < TCACHE_MAX_BINS; ++i)
      {
@@ -329,7 +294,7 @@
  }
  
  /* Initialize tcache.  In the rare case there isn't any memory available,
-@@ -3045,8 +3193,13 @@
+@@ -3045,8 +3177,13 @@
    else
      {
        memset (tcache, 0, bytes);
@@ -344,7 +309,7 @@
      }
  }
  
-@@ -3108,7 +3261,7 @@
+@@ -3108,7 +3245,7 @@
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
          {
@@ -353,7 +318,7 @@
  	    return tcache_get (tc_idx);
  	}
        else
-@@ -3530,7 +3683,7 @@
+@@ -3530,7 +3667,7 @@
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
  	{
