@@ -1,6 +1,6 @@
 # Hardened Tcache Safe-Linking for glibc 2.44
 
-A minimal-change [research patch](glibc-2.44-tcache-self-sentinel-cached-mask.patch) for 64-bit **glibc 2.44** that eliminates single-link address disclosure on both **terminal** and **non-terminal** tcache links across **all 76 tcache bins** (`0..63` small and `64..75` large), while preserving the exact `PROTECT_PTR` / `REVEAL_PTR` macro names, leaving `tcache_put_n` / `tcache_get_n` unchanged, keeping existing `tcache_perthread_struct` field offsets intact (`num_slots` at `0x00`, `entries` at `0x98`), and issuing zero per-thread `getrandom()` syscalls.
+A minimal-change [research patch](glibc-2.44-tcache-self-sentinel-cached-mask.patch) for 64-bit **glibc 2.44** that eliminates single-link address disclosure on both **terminal** and **non-terminal** tcache links across all 76 bins. It combines self-referential empty sentinels with a per-thread 52-bit SipHash-2-4 cached mask, preserving existing tcache struct offsets and hot-path functions with zero per-thread syscalls.
 
 - **Target**: GNU libc 2.44 (`glibc-2.44.tar.xz`, SHA-256 `37f600f2bef3c5e8300147059568b2a2e40a7ad6ccc65ce942556d49429cc667`), modifying only `malloc/malloc.c` in portable C (no inline assembly).
 - **Performance**: **-0.13% overall median**, **+1.92% max** across 48 standalone 2-variant matched benchmark conditions vs stock glibc 2.44 (31 blocks × 2 rounds on Intel Core i5-13600K P-cores; **48/48 conditions ≤ 2.0%**; ~0% on single-chunk baselines `one`/`resident`).
