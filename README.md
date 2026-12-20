@@ -1,4 +1,4 @@
-# Self-Sentinel Tcache (All 76 Bins) with Per-Thread 52-Bit SipHash-2-4 Cached Mask for glibc 2.44
+# Hardened Tcache Safe-Linking for glibc 2.44
 
 A minimal-change [research patch](glibc-2.44-tcache-self-sentinel-cached-mask.patch) for 64-bit **glibc 2.44** that eliminates single-link address disclosure on both **terminal** and **non-terminal** tcache links across **all 76 tcache bins** (`0..63` small and `64..75` large), while preserving the exact `PROTECT_PTR` / `REVEAL_PTR` macro names, leaving `tcache_put_n` / `tcache_get_n` unchanged, keeping existing `tcache_perthread_struct` field offsets intact (`num_slots` at `0x00`, `entries` at `0x98`), and issuing zero per-thread `getrandom()` syscalls.
 
