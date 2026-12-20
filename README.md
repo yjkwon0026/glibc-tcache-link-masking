@@ -81,28 +81,37 @@ Verified with [tests/eval_cached_mask.c](tests/eval_cached_mask.c) ([results/sec
 
 ## Performance
 
-Measured on Linux 7.0.0-48-generic x86-64 (13th Gen Intel Core i5-13600K, P-cores `2 4 6 8`) with [benchmarks/bench244.c](benchmarks/bench244.c) and [benchmarks/measure.py](benchmarks/measure.py): 31 paired blocks × 2 rounds across 48 matched conditions (6 workloads × `{1, 4}` threads × `{0, 16}` `.text` alignments, seed `261220`).
+Measured on Linux 7.0.0-48-generic x86-64 (13th Gen Intel Core i5-13600K, P-cores `2 4 6 8`) with [benchmarks/bench244.c](benchmarks/bench244.c) and [benchmarks/measure.py](benchmarks/measure.py): 31 paired blocks × 2 rounds across **48 matched conditions** (6 workloads × `{1, 4}` threads × `{0, 16}` `.text` alignments, seed `261220`). Negative deltas mean faster than stock glibc 2.44; positive deltas mean overhead.
 
-Raw data: [results/full31_raw.csv](results/full31_raw.csv), summary: [results/full31_summary.csv](results/full31_summary.csv), full report: [results/full31_report.txt](results/full31_report.txt), environment: [results/environment.log](results/environment.log).
+### Overall summary vs. stock glibc 2.44 (48 conditions)
 
-### Overall summary vs stock glibc 2.44 (48 conditions)
-
-| Metric | Wall Time Delta | TSC Delta |
+| Metric | Wall Time | TSC Cycles |
 | --- | ---: | ---: |
-| **Median across 48 conditions** | **-0.13%** | **-0.12%** |
-| **Worst case (max)** | **+2.15%** | **+2.15%** |
+| **Overall median** | **-0.13%** | **-0.12%** |
+| **Best / worst condition** | -5.18% / **+2.15%** | -4.69% / **+2.15%** |
 | **Conditions ≤ +3.0%** | **48 / 48** | **48 / 48** |
 
-### Per-workload wall-time delta ranges (8 conditions per mode)
+### Stock vs. Patched by workload
 
-| Workload | Description | Patched vs Stock |
-| --- | --- | --- |
-| `one` | Depth 1 (100% terminal) | -0.13% .. -0.04% |
-| `resident` | Depth 7..8 (0% terminal) | -0.05% .. +0.09% |
-| `burst7` | Batch depth 7 | -5.18% .. -0.05% |
-| `burst16` | Batch depth 16 (full glibc 2.44 fill/drain) | -4.11% .. -2.22% |
-| `mixed` | Random depth 1..7, sizes 16..1024 B | -3.66% .. -1.13% |
-| `overflow` | Batch depth 32 (arena + tcache refill) | -0.58% .. +2.15% |
+Each row aggregates 4 matched conditions (2 rounds × 2 `.text` alignments, 31 paired blocks per condition). `ns/pair` is the median per-`malloc`/`free`-pair latency across those 4 conditions (for `4T`, aggregate wall time divided by total pairs across all 4 threads).
+
+| Workload | Threads | Stock (ns/pair) | Patched (ns/pair) | Wall Δ (Med) | Wall Range (min .. max) | TSC Δ (Med) |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| `one` | 1T | 3.30 | 3.30 | **-0.10%** | -0.12% .. -0.08% | -0.10% |
+| `one` | 4T | 0.83 | 0.82 | **-0.08%** | -0.13% .. -0.04% | -0.09% |
+| `resident` | 1T | 3.29 | 3.29 | **-0.04%** | -0.05% .. -0.01% | -0.04% |
+| `resident` | 4T | 0.82 | 0.82 | **+0.00%** | -0.01% .. +0.09% | +0.02% |
+| `burst7` | 1T | 3.05 | 3.04 | **-0.08%** | -0.36% .. -0.05% | -0.08% |
+| `burst7` | 4T | 0.80 | 0.77 | **-4.02%** | -5.18% .. -2.87% | -3.63% |
+| `burst16` | 1T | 3.71 | 3.59 | **-3.30%** | -4.11% .. -2.50% | -3.30% |
+| `burst16` | 4T | 0.94 | 0.90 | **-2.91%** | -3.61% .. -2.22% | -2.88% |
+| `mixed` | 1T | 4.80 | 4.67 | **-2.91%** | -3.66% .. -1.87% | -2.91% |
+| `mixed` | 4T | 1.21 | 1.18 | **-1.79%** | -2.90% .. -1.13% | -1.77% |
+| `overflow` | 1T | 9.34 | 9.43 | **+0.86%** | -0.58% .. +2.15% | +0.86% |
+| `overflow` | 4T | 3.37 | 3.39 | **+0.51%** | +0.47% .. +0.60% | +0.46% |
+
+- **Workloads**: `one` (depth 1, 100% terminal), `resident` (depth 7..8, 0% terminal), `burst7` (batch depth 7), `burst16` (batch depth 16, full glibc 2.44 fill/drain), `mixed` (random depth 1..7 across 16..1024 B), `overflow` (batch depth 32, arena + tcache refill).
+- **Artifacts**: [full31_report.txt](results/full31_report.txt) · [full31_summary.csv](results/full31_summary.csv) · [full31_raw.csv](results/full31_raw.csv) · [environment.log](results/environment.log).
 
 ---
 
