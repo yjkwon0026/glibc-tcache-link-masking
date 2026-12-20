@@ -81,37 +81,24 @@ Verified with [tests/eval_cached_mask.c](tests/eval_cached_mask.c) ([results/sec
 
 ## Performance
 
-Measured on Linux 7.0.0-48-generic x86-64 (13th Gen Intel Core i5-13600K, P-cores `2 4 6 8`) with [benchmarks/bench244.c](benchmarks/bench244.c) and [benchmarks/measure.py](benchmarks/measure.py): 31 paired blocks × 2 rounds across **48 matched conditions** (6 workloads × `{1, 4}` threads × `{0, 16}` `.text` alignments, seed `261220`). Negative deltas mean faster than stock glibc 2.44; positive deltas mean overhead.
+Measured on Linux 7.0.0-48-generic x86-64 (13th Gen Intel Core i5-13600K, P-cores `2 4 6 8`) using [benchmarks/bench244.c](benchmarks/bench244.c) and [benchmarks/measure.py](benchmarks/measure.py). Each workload is tested across **8 matched conditions** (`{1, 4}` threads × `{0, 16}` `.text` alignments × 2 rounds, 31 paired blocks per condition, seed `261220`; **48 conditions total**).
 
-### Overall summary vs. stock glibc 2.44 (48 conditions)
+- **Overall median**: **-0.13%** wall time (**-0.12%** CPU timestamp counter) vs. stock glibc 2.44.
+- **Pure tcache paths (`one`, `resident`, `burst7`, `burst16`, `mixed`)**: median **-0.75%**, worst case **+0.09%** across all 40 conditions.
+- **Worst case across all 48 conditions**: **+2.15%** in `overflow` (`48 / 48` conditions ≤ `+3.0%`).
 
-| Metric | Wall Time | TSC Cycles |
-| --- | ---: | ---: |
-| **Overall median** | **-0.13%** | **-0.12%** |
-| **Best / worst condition** | -5.18% / **+2.15%** | -4.69% / **+2.15%** |
-| **Conditions ≤ +3.0%** | **48 / 48** | **48 / 48** |
+*(Negative values = faster than stock; positive values = slower than stock.)*
 
-### Stock vs. Patched by workload
+| Workload | What it tests | Latency per pair (1T, Stock → Patched) | 1T Overhead (Med) | 4T Overhead (Med) | Worst Case (all 8) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `one` | Always terminal (depth 1) | 3.30 → 3.30 ns | **-0.10%** | **-0.08%** | -0.04% |
+| `resident` | Never terminal (steady tcache hit) | 3.29 → 3.29 ns | **-0.04%** | **+0.00%** | +0.09% |
+| `burst7` | Batch fill/drain (depth 7) | 3.05 → 3.04 ns | **-0.08%** | **-4.02%** | -0.05% |
+| `burst16` | Full tcache fill/drain (depth 16) | 3.71 → 3.59 ns | **-3.30%** | **-2.91%** | -2.22% |
+| `mixed` | Random depths & sizes (16–1024 B) | 4.80 → 4.67 ns | **-2.91%** | **-1.79%** | -1.13% |
+| `overflow` | Exceeds tcache (depth 32, arena refill) | 9.34 → 9.43 ns | **+0.86%** | **+0.51%** | +2.15% |
 
-Each row aggregates 4 matched conditions (2 rounds × 2 `.text` alignments, 31 paired blocks per condition). `ns/pair` is the median per-`malloc`/`free`-pair latency across those 4 conditions (for `4T`, aggregate wall time divided by total pairs across all 4 threads).
-
-| Workload | Threads | Stock (ns/pair) | Patched (ns/pair) | Wall Δ (Med) | Wall Range (min .. max) | TSC Δ (Med) |
-| --- | :---: | ---: | ---: | ---: | ---: | ---: |
-| `one` | 1T | 3.30 | 3.30 | **-0.10%** | -0.12% .. -0.08% | -0.10% |
-| `one` | 4T | 0.83 | 0.82 | **-0.08%** | -0.13% .. -0.04% | -0.09% |
-| `resident` | 1T | 3.29 | 3.29 | **-0.04%** | -0.05% .. -0.01% | -0.04% |
-| `resident` | 4T | 0.82 | 0.82 | **+0.00%** | -0.01% .. +0.09% | +0.02% |
-| `burst7` | 1T | 3.05 | 3.04 | **-0.08%** | -0.36% .. -0.05% | -0.08% |
-| `burst7` | 4T | 0.80 | 0.77 | **-4.02%** | -5.18% .. -2.87% | -3.63% |
-| `burst16` | 1T | 3.71 | 3.59 | **-3.30%** | -4.11% .. -2.50% | -3.30% |
-| `burst16` | 4T | 0.94 | 0.90 | **-2.91%** | -3.61% .. -2.22% | -2.88% |
-| `mixed` | 1T | 4.80 | 4.67 | **-2.91%** | -3.66% .. -1.87% | -2.91% |
-| `mixed` | 4T | 1.21 | 1.18 | **-1.79%** | -2.90% .. -1.13% | -1.77% |
-| `overflow` | 1T | 9.34 | 9.43 | **+0.86%** | -0.58% .. +2.15% | +0.86% |
-| `overflow` | 4T | 3.37 | 3.39 | **+0.51%** | +0.47% .. +0.60% | +0.46% |
-
-- **Workloads**: `one` (depth 1, 100% terminal), `resident` (depth 7..8, 0% terminal), `burst7` (batch depth 7), `burst16` (batch depth 16, full glibc 2.44 fill/drain), `mixed` (random depth 1..7 across 16..1024 B), `overflow` (batch depth 32, arena + tcache refill).
-- **Artifacts**: [full31_report.txt](results/full31_report.txt) · [full31_summary.csv](results/full31_summary.csv) · [full31_raw.csv](results/full31_raw.csv) · [environment.log](results/environment.log).
+Full per-condition wall-time and hardware timestamp-counter (`rdtsc`) data with 95% bootstrap confidence intervals: [full31_report.txt](results/full31_report.txt) · [full31_summary.csv](results/full31_summary.csv) · [full31_raw.csv](results/full31_raw.csv) · [environment.log](results/environment.log).
 
 ---
 
