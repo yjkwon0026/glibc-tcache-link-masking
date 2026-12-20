@@ -2,7 +2,7 @@
 
 **putonly** is an experimental patch for 64-bit GNU libc 2.44. It changes only `malloc/malloc.c`, giving each of the 76 tcache bins its own end marker and masking links between entries with a per-thread value.
 
-[Download the patch](glibc-2.44-putonly.patch) · [Threat model](#threat-model) · [Design and limits](#design-and-limits) · [Performance](#performance) · [Test results](#test-results) · [Build and test locally](#build-and-test-locally)
+[Download the patch](glibc-2.44-putonly.patch) · [Threat model](#threat-model) · [Safe-Linking limits](#limits-of-stock-safe-linking) · [Design and limits](#design-and-limits) · [Performance](#performance) · [Test results](#test-results) · [Build and test locally](#build-and-test-locally)
 
 On the tested x86-64 host, the four-slot tcache loop took **4.25–5.54% more time** than stock for 64 B, 512 B and 1 KiB requests at the default cache limit. Raising the limit to 2 MiB enabled two larger requests. Compared with stock at that limit, putonly took **4.21% less time at 2 KiB** and **5.31% less at 8 KiB**.
 
@@ -21,7 +21,15 @@ ASLR initially hides absolute heap addresses. The goal is to limit what tcache l
 | Payload boundaries | Access starts at the `next` field and stops immediately before the next physical chunk's `mchunk_prev_size` field. Both header words are excluded, even if a live allocation's usable size would include the first word. |
 | Excluded memory | The attacker has no direct access to chunk headers, tcache control structures, arena state, the process memory map or arbitrary addresses. |
 
-The model distinguishes partial address disclosure from unique address recovery. It treats terminal and nonterminal links separately.
+## Limits of stock Safe-Linking
+
+In stock glibc 2.44, Safe-Linking combines pointer masking with alignment checks to reduce the risk of pointer hijacking. The `PROTECT_PTR` macro in `malloc/malloc.c` derives the mask from the address of the `next` field by discarding its lowest 12 bits.
+
+- **Terminal links expose the mask.** When the successor is `NULL`, the stored word is the position mask itself. This reveals the containing 4 KiB region without any knowledge of chunk spacing. The mask alone does not identify the exact position within that region.
+- **Multiple links share a mask.** The mask changes only at aligned 4 KiB boundaries. On systems with 4 KiB pages, every `next` field on the same page uses the same mask. The granularity stays at 4 KiB even on systems with larger pages.
+- **Known offsets constrain nonterminal links.** When the distance between two linked chunks is known, the mask and successor address both depend on the first chunk's address. If that absolute address is already known, the signed offset alone determines the successor's address in **O(1)** time.
+
+Under the threat model above, the first chunk's absolute address is initially unknown. Given a stored link and a known offset, narrowing the set of possible addresses is **partial disclosure**. Only a single remaining candidate establishes **unique recovery**.
 
 ## Design and limits
 
