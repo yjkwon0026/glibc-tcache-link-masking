@@ -1,3 +1,4 @@
 * text=auto eol=lf
 *.csv -text
-*.patch text eol=lf
+# A blank context line in a unified diff contains a single space.
+*.patch text eol=lf whitespace=-blank-at-eol
