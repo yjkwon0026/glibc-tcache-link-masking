@@ -1,6 +1,6 @@
-From ee589d76da1c5df5dbc77bdc1c979577c35212ff Mon Sep 17 00:00:00 2001
+From e8bb495a82ceeedb2bafbed5418ec177f0f3a24d Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Tue, 22 Dec 2026 02:21:10 +0900
+Date: Tue, 22 Dec 2026 02:32:23 +0900
 Subject: [PATCH 2/2] malloc: Specialize large tcache bin insertion and lookup
 
 This optimization depends on the self-referential sentinels and
@@ -37,10 +37,10 @@ restores %rbx on this build.
  1 file changed, 49 insertions(+), 36 deletions(-)
 
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 40439b6..bbd917e 100644
+index 2f1c5dd..38ec5de 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
-@@ -2923,51 +2923,69 @@ tcache_bin_head (size_t tc_idx)
+@@ -2906,51 +2906,69 @@ tcache_bin_head (size_t tc_idx)
    __asm__ ("" : "+r" (head));
    return head;
  }
@@ -140,7 +140,7 @@ index 40439b6..bbd917e 100644
  
  static void tcache_init (mstate av);
  
-@@ -3228,14 +3246,9 @@ __libc_malloc (size_t bytes)
+@@ -3171,14 +3189,9 @@ __libc_malloc (size_t bytes)
  	  if (*head != (tcache_entry *) head)
  	    return tcache_get_n (tc_idx, head, false);
  	}

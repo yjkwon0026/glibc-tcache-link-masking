@@ -1,6 +1,6 @@
 common (make subdirs=malloc check)
-319 PASS
+323 PASS
 42 UNSUPPORTED
 split (make subdirs=malloc check)
-319 PASS
+323 PASS
 42 UNSUPPORTED

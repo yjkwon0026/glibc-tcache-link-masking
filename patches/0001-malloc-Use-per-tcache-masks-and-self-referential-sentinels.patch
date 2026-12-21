@@ -1,6 +1,6 @@
-From 68aa36408546d2ccc909ec87ce9daac2d1aa7e76 Mon Sep 17 00:00:00 2001
+From fab80d7083ce4ef78d0eae28d1c6ebb81362f0db Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Tue, 22 Dec 2026 02:15:23 +0900
+Date: Tue, 22 Dec 2026 02:32:23 +0900
 Subject: [PATCH 1/2] malloc: Use per-tcache masks and self-referential
  sentinels
 
@@ -34,14 +34,76 @@ This removes the direct disclosure of the last link's region.
 It loses position dependence within each cache.  Moving an encoded
 link within that cache preserves its decoded value.  The alignment
 and double-free checks remain in place.
----
- malloc/arena.c                     |   5 +
- malloc/malloc.c                    | 227 ++++++++++++++++++++++-------
- sysdeps/generic/malloc-machine.h   |   5 +
- sysdeps/mach/hurd/malloc-machine.h |   3 +
- sysdeps/nptl/malloc-machine.h      |   3 +
- 5 files changed, 189 insertions(+), 54 deletions(-)
 
+Register four internal malloc tests.  Exercise empty and populated
+bins, thread shutdown, disabled caching and large-bin ordering.
+Share the key reader and SipHash implementation in a private header
+so a test can supply short reads, errors and a known input without
+changing libc's entropy source.
+---
+ malloc/Makefile                     |  14 ++-
+ malloc/arena.c                      |   5 +
+ malloc/malloc.c                     | 170 +++++++++++++++++++---------
+ malloc/tcache-key.h                 |  87 ++++++++++++++
+ malloc/tst-malloc-tcache-disabled.c |  42 +++++++
+ malloc/tst-malloc-tcache-key.c      |  82 ++++++++++++++
+ malloc/tst-malloc-tcache-large.c    |  77 +++++++++++++
+ malloc/tst-malloc-tcache-sentinel.c |  72 ++++++++++++
+ sysdeps/generic/malloc-machine.h    |   5 +
+ sysdeps/mach/hurd/malloc-machine.h  |   3 +
+ sysdeps/nptl/malloc-machine.h       |   3 +
+ 11 files changed, 505 insertions(+), 55 deletions(-)
+ create mode 100644 malloc/tcache-key.h
+ create mode 100644 malloc/tst-malloc-tcache-disabled.c
+ create mode 100644 malloc/tst-malloc-tcache-key.c
+ create mode 100644 malloc/tst-malloc-tcache-large.c
+ create mode 100644 malloc/tst-malloc-tcache-sentinel.c
+
+diff --git a/malloc/Makefile b/malloc/Makefile
+index 72aa77a..e1ef4ee 100644
+--- a/malloc/Makefile
++++ b/malloc/Makefile
+@@ -90,9 +90,15 @@ tests += \
+   tst-mallocstate \
+ # tests
+ endif
+ 
+-tests-internal := tst-scratch_buffer
++tests-internal := \
++  tst-malloc-tcache-disabled \
++  tst-malloc-tcache-key \
++  tst-malloc-tcache-large \
++  tst-malloc-tcache-sentinel \
++  tst-scratch_buffer \
++# tests-internal
+ 
+ # The dynarray framework is only available inside glibc.
+ tests-internal += \
+   tst-dynarray \
+@@ -266,8 +272,9 @@ tests-link-with-libpthread = \
+   tst-malloc-stats-cancellation-malloc-hugetlb1 \
+   tst-malloc-stats-cancellation-malloc-hugetlb2 \
+   tst-malloc-stats-cancellation-mcheck \
+   tst-malloc-tcache-leak \
++  tst-malloc-tcache-sentinel \
+   tst-malloc-thread-exit \
+   tst-malloc-thread-exit-malloc-check \
+   tst-malloc-thread-exit-malloc-hugetlb1 \
+   tst-malloc-thread-exit-malloc-hugetlb2 \
+@@ -450,8 +457,13 @@ endif
+ malloc-check-env = \
+   MALLOC_CHECK_=3 \
+   LD_PRELOAD=$(objpfx)/libc_malloc_debug.so
+ 
++tst-malloc-tcache-disabled-ENV = GLIBC_TUNABLES=glibc.malloc.tcache_count=0
++tst-malloc-tcache-large-ENV = \
++  GLIBC_TUNABLES=glibc.malloc.tcache_count=8:glibc.malloc.tcache_max=16384
++tst-malloc-tcache-sentinel-ENV = GLIBC_TUNABLES=glibc.malloc.tcache_count=2
++
+ tst-malloc-check-ENV = $(malloc-check-env)
+ tst-malloc-usable-ENV = $(malloc-check-env)
+ tst-malloc-usable-threaded-main-ENV = $(malloc-check-env)
+ tst-malloc-usable-threaded-worker-ENV = $(malloc-check-env)
 diff --git a/malloc/arena.c b/malloc/arena.c
 index 1ed419a..166ba01 100644
 --- a/malloc/arena.c
@@ -77,7 +139,7 @@ index 1ed419a..166ba01 100644
  
    if (mp_.hp_pagesize > 0 && mp_.hp_pagesize <= heap_max_size ())
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 8fe8b18..40439b6 100644
+index 8fe8b18..2f1c5dd 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -312,21 +312,8 @@ verify (PTRDIFF_MAX <= SIZE_MAX / 2);
@@ -158,7 +220,7 @@ index 8fe8b18..40439b6 100644
  /* This is the default, and means "check to see if a real tcache
     should be allocated."  */
  static __always_inline bool
-@@ -2765,14 +2772,18 @@ tcache_enabled (void)
+@@ -2765,9 +2772,9 @@ tcache_enabled (void)
  /* Sets the tcache to DISABLED state.  */
  static __always_inline void
  tcache_set_disabled (void)
@@ -169,34 +231,12 @@ index 8fe8b18..40439b6 100644
  
  /* Process-wide key to try and catch a double-free in the same thread.  */
  static uintptr_t tcache_key;
- 
-+/* Keep the SipHash key separate from the value stored in freed chunks.  */
-+static uint64_t tcache_link_key[2];
-+static bool tcache_link_key_ready;
-+
- /* The value of tcache_key does not really have to be a cryptographically
-    secure random number.  It only needs to be arbitrary enough so that it does
-    not collide with values present in applications.  If a collision does happen
-    consistently enough, it could cause a degradation in performance since the
-@@ -2809,15 +2820,45 @@ tcache_key_initialize (void)
+@@ -2809,15 +2816,32 @@ tcache_key_initialize (void)
  #endif
      }
  }
  
-+/* Called after the tcache count tunable has been applied.  */
-+static __attribute__ ((noinline)) void
-+tcache_link_key_initialize (void)
-+{
-+  /* Match the existing getrandom request size.  Leave caching disabled
-+     if any part of the key is unavailable.  */
-+  unsigned char *key = (unsigned char *) tcache_link_key;
-+  const size_t step = sizeof (uintptr_t);
-+  for (size_t i = 0; i < sizeof (tcache_link_key); i += step)
-+    if (__getrandom_nocancel_nostatus_direct (key + i, step, GRND_NONBLOCK)
-+	!= step)
-+      return;
-+  tcache_link_key_ready = true;
-+}
++#include "tcache-key.h"
 +
  static __always_inline size_t
  large_csize2tidx(size_t nb)
@@ -224,7 +264,7 @@ index 8fe8b18..40439b6 100644
     for more chunks.  */
  static __always_inline void
  tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
-@@ -2829,15 +2870,16 @@ tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
+@@ -2829,15 +2853,16 @@ tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
    e->key = tcache_key;
  
    if (!mangled)
@@ -244,7 +284,7 @@ index 8fe8b18..40439b6 100644
    --(tcache->num_slots[tc_idx]);
  }
  
-@@ -2850,17 +2892,17 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
+@@ -2850,17 +2875,17 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
    tcache_entry *e;
    if (!mangled)
      e = *ep;
@@ -265,7 +305,7 @@ index 8fe8b18..40439b6 100644
    ++(tcache->num_slots[tc_idx]);
    e->key = 0;
    return (void *) e;
-@@ -2871,26 +2913,30 @@ tcache_put (mchunkptr chunk, size_t tc_idx)
+@@ -2871,26 +2896,30 @@ tcache_put (mchunkptr chunk, size_t tc_idx)
  {
    tcache_put_n (chunk, tc_idx, &tcache->entries[tc_idx], false);
  }
@@ -303,7 +343,7 @@ index 8fe8b18..40439b6 100644
      }
  
    *demangled_ptr = te;
-@@ -2915,9 +2961,10 @@ tcache_get_large (size_t tc_idx, size_t nb)
+@@ -2915,9 +2944,10 @@ tcache_get_large (size_t tc_idx, size_t nb)
    bool mangled = false;
    tcache_entry *te;
    entry = tcache_location_large (nb, tc_idx, &mangled, &te);
@@ -315,7 +355,7 @@ index 8fe8b18..40439b6 100644
  
    return tcache_get_n (tc_idx, entry, mangled);
  }
-@@ -2934,23 +2981,24 @@ tcache_get_align (size_t nb, size_t alignment)
+@@ -2934,23 +2964,24 @@ tcache_get_align (size_t nb, size_t alignment)
          tc_idx = large_csize2tidx (nb);
  
        /* The tcache itself isn't encoded, but the chain is.  */
@@ -343,7 +383,7 @@ index 8fe8b18..40439b6 100644
  	  && PTR_IS_ALIGNED (te, alignment))
  	return tcache_get_n (tc_idx, tep, mangled);
      }
-@@ -2965,12 +3013,13 @@ tcache_double_free_verify (tcache_entry *e)
+@@ -2965,12 +2996,13 @@ tcache_double_free_verify (tcache_entry *e)
    tcache_entry *tmp;
    for (size_t tc_idx = 0; tc_idx < TCACHE_MAX_BINS; ++tc_idx)
      {
@@ -359,7 +399,7 @@ index 8fe8b18..40439b6 100644
  	  if (cnt >= mp_.tcache_count)
  	    malloc_printerr ("free(): too many chunks detected in tcache");
  	  if (__glibc_unlikely (misaligned_mem (tmp)))
-@@ -3002,33 +3051,95 @@ tcache_thread_shutdown (void)
+@@ -3002,33 +3034,55 @@ tcache_thread_shutdown (void)
    /* Free all of the entries and the tcache itself back to the arena
       heap for coalescing.  */
    for (i = 0; i < TCACHE_MAX_BINS; ++i)
@@ -390,6 +430,136 @@ index 8fe8b18..40439b6 100644
  
 -/* Initialize tcache.  In the rare case there isn't any memory available,
 -   later calls will retry initialization.  */
++/* Use a cached ID to vary the input across forks where available.
++   The sequence distinguishes reused IDs until wrap.  Neither field
++   needs to be secret, and the mask need not be unique.  */
++static uintptr_t
++tcache_link_mask (void)
++{
++  static uint32_t sequence;
++  uint32_t id = TCACHE_MASK_CONTEXT ();
++  uintptr_t mask;
++  do
++    {
++      uint32_t n = atomic_fetch_add_relaxed (&sequence, 1);
++      mask = tcache_siphash (((uint64_t) id << 32) | n);
++    }
++  while (mask == 0);
++  return mask;
++}
++
++/* Initialize the cache once, leaving it disabled on failure.  */
+ static void
+ tcache_init (mstate av)
+ {
+   /* Set this unconditionally to avoid infinite loops.  */
+   tcache_set_disabled ();
+-  if (mp_.tcache_count == 0)
++  if (mp_.tcache_count == 0 || !tcache_link_key_ready)
+     return;
+ 
+   size_t bytes = sizeof (tcache_perthread_struct);
+   if (av)
+@@ -3043,11 +3097,16 @@ tcache_init (mstate av)
+       tcache_set_disabled ();
+     }
+   else
+     {
+-      memset (tcache, 0, bytes);
++      /* Every field is initialized here, including the empty heads.  */
++      tcache->link_mask = tcache_link_mask ();
++      tcache_put_mask = tcache->link_mask;
+       for (int i = 0; i < TCACHE_MAX_BINS; i++)
+-	tcache->num_slots[i] = mp_.tcache_count;
++	{
++	  tcache->num_slots[i] = mp_.tcache_count;
++	  tcache->entries[i] = (tcache_entry *) &tcache->entries[i];
++	}
+     }
+ }
+ 
+ #else  /* !USE_TCACHE */
+@@ -3107,10 +3166,11 @@ __libc_malloc (size_t bytes)
+       size_t tc_idx = csize2tidx (nb);
+ 
+       if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
+         {
+-	  if (tcache->entries[tc_idx] != NULL)
+-	    return tcache_get (tc_idx);
++	  tcache_entry **head = tcache_bin_head (tc_idx);
++	  if (*head != (tcache_entry *) head)
++	    return tcache_get_n (tc_idx, head, false);
+ 	}
+       else
+         {
+ 	  tc_idx = large_csize2tidx (nb);
+@@ -3529,10 +3589,12 @@ __libc_calloc (size_t n, size_t elem_size)
+       size_t tc_idx = csize2tidx (nb);
+ 
+       if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
+ 	{
+-	  if (tcache->entries[tc_idx] != NULL)
+-	    return clear_memory (tcache_get (tc_idx), tidx2usize (tc_idx));
++	  tcache_entry **head = tcache_bin_head (tc_idx);
++	  if (*head != (tcache_entry *) head)
++	    return clear_memory (tcache_get_n (tc_idx, head, false),
++				 tidx2usize (tc_idx));
+ 	}
+       else
+ 	{
+ 	  tc_idx = large_csize2tidx (nb);
+diff --git a/malloc/tcache-key.h b/malloc/tcache-key.h
+new file mode 100644
+index 0000000..7084c64
+--- /dev/null
++++ b/malloc/tcache-key.h
+@@ -0,0 +1,87 @@
++/* Private tcache link key and fixed-length SipHash-2-4.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#ifndef MALLOC_TCACHE_KEY_H
++#define MALLOC_TCACHE_KEY_H
++
++#include <not-cancel.h>
++#include <stdbool.h>
++#include <stdbit.h>
++#include <stdint.h>
++#include <sys/random.h>
++
++/* Keep the SipHash key separate from the value stored in freed chunks.  */
++static uint64_t tcache_link_key[2];
++static bool tcache_link_key_ready;
++
++/* Called after the tcache count tunable has been applied.  */
++static __attribute__ ((noinline)) void
++tcache_link_key_initialize (void)
++{
++  /* Match the existing getrandom request size.  Leave caching disabled
++     if any part of the key is unavailable.  */
++  unsigned char *key = (unsigned char *) tcache_link_key;
++  const size_t step = sizeof (uintptr_t);
++  for (size_t i = 0; i < sizeof (tcache_link_key); i += step)
++    if (__getrandom_nocancel_nostatus_direct (key + i, step, GRND_NONBLOCK)
++	!= step)
++      return;
++  tcache_link_key_ready = true;
++}
++
 +static inline void
 +tcache_sipround (uint64_t v[4])
 +{
@@ -430,84 +600,304 @@ index 8fe8b18..40439b6 100644
 +  return v[0] ^ v[1] ^ v[2] ^ v[3];
 +}
 +
-+/* Use a cached ID to vary the input across forks where available.
-+   The sequence distinguishes reused IDs until wrap.  Neither field
-+   needs to be secret, and the mask need not be unique.  */
-+static uintptr_t
-+tcache_link_mask (void)
++#endif /* MALLOC_TCACHE_KEY_H */
+diff --git a/malloc/tst-malloc-tcache-disabled.c b/malloc/tst-malloc-tcache-disabled.c
+new file mode 100644
+index 0000000..df8f924
+--- /dev/null
++++ b/malloc/tst-malloc-tcache-disabled.c
+@@ -0,0 +1,42 @@
++/* Check allocation and release with the disabled tcache sentinel.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <malloc.h>
++#include <stdlib.h>
++#include <support/check.h>
++#include <support/support.h>
++
++static int
++do_test (void)
 +{
-+  static uint32_t sequence;
-+  uint32_t id = TCACHE_MASK_CONTEXT ();
-+  uintptr_t mask;
-+  do
++  /* The first free switches from the inactive to the disabled dummy.
++     Subsequent frees must return storage directly to the arena.  */
++  free (xmalloc (256));
++  for (int i = 0; i < 3; ++i)
 +    {
-+      uint32_t n = atomic_fetch_add_relaxed (&sequence, 1);
-+      mask = tcache_siphash (((uint64_t) id << 32) | n);
++      unsigned char *p = xcalloc (1, 256);
++      TEST_COMPARE (p[0], 0);
++      TEST_COMPARE (p[255], 0);
++      size_t before = mallinfo2 ().uordblks;
++      free (p);
++      TEST_VERIFY (mallinfo2 ().uordblks < before);
 +    }
-+  while (mask == 0);
-+  return mask;
++  return 0;
 +}
 +
-+/* Initialize the cache once, leaving it disabled on failure.  */
- static void
- tcache_init (mstate av)
- {
-   /* Set this unconditionally to avoid infinite loops.  */
-   tcache_set_disabled ();
--  if (mp_.tcache_count == 0)
-+  if (mp_.tcache_count == 0 || !tcache_link_key_ready)
-     return;
- 
-   size_t bytes = sizeof (tcache_perthread_struct);
-   if (av)
-@@ -3043,11 +3154,16 @@ tcache_init (mstate av)
-       tcache_set_disabled ();
-     }
-   else
-     {
--      memset (tcache, 0, bytes);
-+      /* Every field is initialized here, including the empty heads.  */
-+      tcache->link_mask = tcache_link_mask ();
-+      tcache_put_mask = tcache->link_mask;
-       for (int i = 0; i < TCACHE_MAX_BINS; i++)
--	tcache->num_slots[i] = mp_.tcache_count;
-+	{
-+	  tcache->num_slots[i] = mp_.tcache_count;
-+	  tcache->entries[i] = (tcache_entry *) &tcache->entries[i];
-+	}
-     }
- }
- 
- #else  /* !USE_TCACHE */
-@@ -3107,10 +3223,11 @@ __libc_malloc (size_t bytes)
-       size_t tc_idx = csize2tidx (nb);
- 
-       if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
-         {
--	  if (tcache->entries[tc_idx] != NULL)
--	    return tcache_get (tc_idx);
-+	  tcache_entry **head = tcache_bin_head (tc_idx);
-+	  if (*head != (tcache_entry *) head)
-+	    return tcache_get_n (tc_idx, head, false);
- 	}
-       else
-         {
- 	  tc_idx = large_csize2tidx (nb);
-@@ -3529,10 +3646,12 @@ __libc_calloc (size_t n, size_t elem_size)
-       size_t tc_idx = csize2tidx (nb);
- 
-       if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
- 	{
--	  if (tcache->entries[tc_idx] != NULL)
--	    return clear_memory (tcache_get (tc_idx), tidx2usize (tc_idx));
-+	  tcache_entry **head = tcache_bin_head (tc_idx);
-+	  if (*head != (tcache_entry *) head)
-+	    return clear_memory (tcache_get_n (tc_idx, head, false),
-+				 tidx2usize (tc_idx));
- 	}
-       else
- 	{
- 	  tc_idx = large_csize2tidx (nb);
++#include <support/test-driver.c>
+diff --git a/malloc/tst-malloc-tcache-key.c b/malloc/tst-malloc-tcache-key.c
+new file mode 100644
+index 0000000..c7eb859
+--- /dev/null
++++ b/malloc/tst-malloc-tcache-key.c
+@@ -0,0 +1,82 @@
++/* Test tcache link key initialization and the eight-byte SipHash vector.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <errno.h>
++#include <not-cancel.h>
++#include <stdint.h>
++#include <string.h>
++#include <support/check.h>
++#include <sys/random.h>
++
++/* Use native words so the numeric SipHash input is the same on both
++   little-endian and big-endian targets.  */
++static const uint64_t key[2] =
++  { UINT64_C (0x0706050403020100), UINT64_C (0x0f0e0d0c0b0a0908) };
++static size_t offset;
++static size_t fail_at;
++static ssize_t result;
++
++static ssize_t
++read_key (void *buf, size_t size, unsigned int flags)
++{
++  TEST_COMPARE (flags, GRND_NONBLOCK);
++  TEST_COMPARE (size, sizeof (uintptr_t));
++  TEST_VERIFY_EXIT (offset < sizeof (key) && size <= sizeof (key) - offset);
++  size_t start = offset;
++  offset += size;
++  if (start == fail_at)
++    return result;
++  memcpy (buf, (const unsigned char *) key + start, size);
++  return size;
++}
++
++/* Substitute only the entropy source in this translation unit.  */
++#undef __getrandom_nocancel_nostatus_direct
++#define __getrandom_nocancel_nostatus_direct read_key
++#include "tcache-key.h"
++#undef __getrandom_nocancel_nostatus_direct
++
++static int
++do_test (void)
++{
++  /* Stop at the first failed or short read, even after a valid prefix.  */
++  static const ssize_t failures[] = { -EAGAIN, -EPERM, 0, 1 };
++  for (fail_at = 0; fail_at < sizeof (key); fail_at += sizeof (uintptr_t))
++    for (size_t i = 0; i < sizeof (failures) / sizeof (failures[0]); ++i)
++      {
++        offset = 0;
++        result = failures[i];
++        tcache_link_key_initialize ();
++        TEST_VERIFY (!tcache_link_key_ready);
++        TEST_COMPARE (offset, fail_at + sizeof (uintptr_t));
++      }
++
++  offset = 0;
++  memset (tcache_link_key, 0, sizeof (tcache_link_key));
++  tcache_link_key_initialize ();
++  TEST_VERIFY (tcache_link_key_ready);
++  TEST_COMPARE (offset, sizeof (key));
++  TEST_COMPARE_BLOB (tcache_link_key, sizeof (tcache_link_key),
++                     key, sizeof (key));
++  /* SipHash-2-4 reference vector for message bytes 00 through 07.  */
++  TEST_COMPARE (tcache_siphash (UINT64_C (0x0706050403020100)),
++                UINT64_C (0x93f5f5799a932462));
++  return 0;
++}
++
++#include <support/test-driver.c>
+diff --git a/malloc/tst-malloc-tcache-large.c b/malloc/tst-malloc-tcache-large.c
+new file mode 100644
+index 0000000..5a9310d
+--- /dev/null
++++ b/malloc/tst-malloc-tcache-large.c
+@@ -0,0 +1,77 @@
++/* Check sorted tcache insertion, exact-size reuse and lookup misses.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <support/check.h>
++#include <support/support.h>
++
++static int
++do_test (void)
++{
++  /* All requests are in one large bin.  Insert at the head, in the
++     middle and at the end, including a second entry of equal size.  */
++  static const size_t sizes[] = { 10240, 9216, 12288, 9728, 10240, 11264 };
++  static const int order[] = { 2, 4, 1, 0, 5, 3 };
++  enum { count = sizeof (sizes) / sizeof (sizes[0]) };
++  void *p[count];
++  uintptr_t saved[count];
++  for (int i = 0; i < count; ++i)
++    {
++      p[i] = xmalloc (sizes[i]);
++      saved[i] = (uintptr_t) p[i];
++      memset (p[i], 0x5a, sizes[i]);
++    }
++  for (int i = 0; i < count; ++i)
++    free (p[i]);
++
++  /* Miss before the head, between entries and beyond the last entry.
++     Keep these allocations live while checking the original entries.  */
++  void *low = xmalloc (8704);
++  void *middle = xmalloc (9984);
++  void *high = xmalloc (13312);
++
++  /* Remove the tail first.  Equal sizes must come back in LIFO order.  */
++  for (int i = 0; i < count; ++i)
++    {
++      int k = order[i];
++      size_t n = sizes[k];
++      unsigned char *q = i % 2 ? xcalloc (1, n) : xmalloc (n);
++      TEST_COMPARE ((uintptr_t) q, saved[k]);
++      if (i % 2)
++        {
++          TEST_COMPARE (q[0], 0);
++          TEST_COMPARE (q[n - 1], 0);
++        }
++      p[k] = q;
++    }
++
++  /* Refill the empty bin and take an exact head hit.  */
++  free (p[0]);
++  p[0] = xmalloc (sizes[0]);
++  TEST_COMPARE ((uintptr_t) p[0], saved[0]);
++  for (int i = 0; i < count; ++i)
++    free (p[i]);
++  free (low);
++  free (middle);
++  free (high);
++  return 0;
++}
++
++#include <support/test-driver.c>
+diff --git a/malloc/tst-malloc-tcache-sentinel.c b/malloc/tst-malloc-tcache-sentinel.c
+new file mode 100644
+index 0000000..19da584
+--- /dev/null
++++ b/malloc/tst-malloc-tcache-sentinel.c
+@@ -0,0 +1,72 @@
++/* Check transitions between empty and populated thread cache bins.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <support/check.h>
++#include <support/support.h>
++#include <support/xthread.h>
++
++static void *
++worker (void *closure)
++{
++  /* Use two distinct bins with two slots each.  Drain one while the
++     other is populated, then reuse each empty bin.  */
++  static const size_t sizes[] = { 128, 384 };
++  void *p[2][2];
++  uintptr_t saved[2][2];
++  for (int round = 0; round < 3; ++round)
++    {
++      for (int bin = 0; bin < 2; ++bin)
++        for (int i = 0; i < 2; ++i)
++          {
++            p[bin][i] = xmalloc (sizes[bin]);
++            saved[bin][i] = (uintptr_t) p[bin][i];
++            memset (p[bin][i], 0x5a, sizes[bin]);
++          }
++      for (int i = 0; i < 2; ++i)
++        for (int bin = 0; bin < 2; ++bin)
++          free (p[bin][i]);
++
++      for (int bin = 0; bin < 2; ++bin)
++        for (int i = 1; i >= 0; --i)
++          {
++            unsigned char *q = xcalloc (1, sizes[bin]);
++            TEST_COMPARE ((uintptr_t) q, saved[bin][i]);
++            TEST_COMPARE (q[0], 0);
++            TEST_COMPARE (q[sizes[bin] - 1], 0);
++            p[bin][i] = q;
++          }
++      for (int bin = 0; bin < 2; ++bin)
++        for (int i = 0; i < 2; ++i)
++          free (p[bin][i]);
++    }
++  /* Thread shutdown must drain both lists using the saved cache.  */
++  return NULL;
++}
++
++static int
++do_test (void)
++{
++  for (int i = 0; i < 4; ++i)
++    xpthread_join (xpthread_create (NULL, worker, NULL));
++  return 0;
++}
++
++#include <support/test-driver.c>
 diff --git a/sysdeps/generic/malloc-machine.h b/sysdeps/generic/malloc-machine.h
 index 424c5af..1924b1f 100644
 --- a/sysdeps/generic/malloc-machine.h

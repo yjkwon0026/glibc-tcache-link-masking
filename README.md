@@ -81,9 +81,20 @@ The 16-worker results went the other way. Split took longer than Common in five 
 
 ## Validation
 
+Patch 1 registers four tests in `malloc/Makefile` under `tests-internal`. Run `make subdirs=malloc check` after either stage to execute them.
+
+| Test | What it checks |
+| --- | --- |
+| `tst-malloc-tcache-sentinel` | Two small bins repeatedly empty and refill in worker threads. It checks LIFO reuse and zeroing, then exits with both bins populated. |
+| `tst-malloc-tcache-disabled` | With a zero cache count, freeing a small allocation reduces the arena's in-use byte count. |
+| `tst-malloc-tcache-large` | Three lookup misses leave the sorted entries available. The test checks exact-size reuse, equal-size LIFO order, zeroing and refill after draining. |
+| `tst-malloc-tcache-key` | A test-local reader simulates errors, empty and short reads at each key position. A complete read must reproduce the eight-byte SipHash-2-4 reference vector. |
+
+The allocator and key test include the same private `malloc/tcache-key.h`. The simulated reader affects only the test executable. The separate startup check below exercises the actual libc initialization path.
+
 Both stages passed the [lifecycle and sorted-bin checks](tests/run.sh) across 18 cache configurations and all 12 large bins on x86-64. [Early allocation checks](tests/early.sh) covered eight configurations including preinit, constructors and a new libc namespace. [Startup tests](tests/startup.py) covered six count settings and six simulated key-read failures per stage. A post-startup [seccomp check](tests/seccomp.c) passed with caching enabled and disabled.
 
-The [glibc malloc check summary](results/malloc-check.sum) was identical for each stage, with 312 passes, 42 unsupported tests and no failures in the malloc subdirectory. Including seven top-level checks, [each full invocation](results/check-totals.txt) reported 319 passes, 42 unsupported tests and no failures. The early allocation tests also passed in a static build. We verified the .text, .rodata, .data.rel.ro and .relr.dyn sections of the three timed libraries against separate builds from a pristine release tree. All reported results here are for Linux x86-64.
+The [glibc malloc check summary](results/malloc-check.sum) was identical for each stage, with 316 passes, 42 unsupported tests and no failures in the malloc subdirectory. Including seven top-level checks, [each full invocation](results/check-totals.txt) reported 323 passes, 42 unsupported tests and no failures. The early allocation tests also passed in a static build. The performance data above come from the builds before test integration. For each patched stage the rebuilt library matched the timed library in `.rodata`, `.data.rel.ro` and `.relr.dyn`. Moving the helpers to a private header changed only 17 assertion line numbers in `.text`. All reported results here are for Linux x86-64.
 
 ## Build and test
 
