@@ -52,11 +52,15 @@ Let `A` be the address of the entry's `next` field and `E` the word stored there
 
 ### Mask reuse and tcache poisoning remain concerns
 
-Stock links in the same 4 KiB region share a mask. The patch **widens mask reuse** to all bins and regions in one thread. An attacker who learns any heap address by other means can recover `M` from one link. That reveals the 4 KiB region of the TLS variable and allows forged links anywhere in the thread. XORing two stored links cancels `M` and leaves the XOR of their decoded pointers, `P1 XOR P2`. With a known offset, this shows which bits change when the offset is added, but not `P1` itself. The encoding does not authenticate a link or bind it to its location, so the patch provides no general protection against link replay or tcache poisoning.
+Stock links in the same 4 KiB region share a mask. The patch **widens mask reuse** to all bins and regions in one thread. An attacker who learns any heap address by other means can recover `M` from one link. That reveals the 4 KiB region of the TLS variable and allows forged links anywhere in the thread. XORing two stored links cancels `M` and leaves the XOR of their decoded pointers, `P1 XOR P2`. With a known offset, a single pair shows only which bits change when the offset is added, not `P1` itself. Pairs at several chosen offsets can reveal more bits, bounded by the heap span the attacker can arrange. The encoding does not authenticate a link or bind it to its location, so the patch provides no general protection against link replay or tcache poisoning.
+
+### The mask is tied to the libc load address
+
+The `tcache` pointer sits at a fixed offset from the thread pointer. On our glibc 2.44 build, the main and worker thread pointers were at constant offsets from the libc base in 50 of 50 runs on one x86-64 host. A libc address therefore gives `M`. Conversely, one heap address and one stored link give `M`, which gives the libc base. Stock Safe-Linking does not connect these regions.
 
 ## Performance
 
-All percentages are **changes in time relative to stock glibc 2.44**. Negative values mean faster execution. Each pair uses the same request size or thread count and cache settings on both builds. The three drivers are the unmodified [glibc 2.44 benchtests](https://github.com/bminor/glibc/tree/c3a3a9808ad3ab4a3336836833f83288b672ccbf/benchtests) `bench-malloc-tcache`, `bench-malloc-simple` and `bench-malloc-thread`.
+All percentages are **changes in time relative to stock glibc 2.44**. Negative values mean faster execution. Each pair uses the same request size or thread count and cache settings on both builds. The three drivers are the unmodified [glibc 2.44 benchtests](https://sourceware.org/git/?p=glibc.git;a=tree;f=benchtests;hb=glibc-2.44) `bench-malloc-tcache`, `bench-malloc-simple` and `bench-malloc-thread`. Runs were pinned to separate physical cores under the powersave governor, without a fixed CPU frequency. See [the measurement details](#how-to-read-the-measurements).
 
 [Summary of all 40 conditions](results/benchmarks.csv) · [Individual paired times](results/paired-times.csv)
 
