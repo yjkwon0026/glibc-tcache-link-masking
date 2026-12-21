@@ -1,4 +1,4 @@
-# Tcache self-sentinels for glibc 2.44
+# Tcache TLS page mask and self-sentinels for glibc 2.44
 
 This experimental patch changes how glibc marks the end of a thread's list of cached allocations and how it masks pointers between entries. It changes only `malloc/malloc.c`. We tested it on x86-64.
 
@@ -52,11 +52,11 @@ Let `A` be the address of the entry's `next` field and `E` the word stored there
 
 ### Mask reuse and tcache poisoning remain concerns
 
-Stock links in the same 4 KiB region share a mask. The patch **widens mask reuse** to all bins and regions in one thread. Observations of multiple links can therefore remain correlated. The encoding does not authenticate a link or bind it to its location, so the patch provides no general protection against link replay or tcache poisoning.
+Stock links in the same 4 KiB region share a mask. The patch **widens mask reuse** to all bins and regions in one thread. An attacker who learns any heap address by other means can recover `M` from one link. That reveals the 4 KiB region of the TLS variable and allows forged links anywhere in the thread. XORing two stored links cancels `M` and leaves the XOR of their decoded pointers, `P1 XOR P2`. With a known offset, this shows which bits change when the offset is added, but not `P1` itself. The encoding does not authenticate a link or bind it to its location, so the patch provides no general protection against link replay or tcache poisoning.
 
 ## Performance
 
-All percentages are **changes in time relative to stock glibc 2.44**. Negative values mean faster execution. Each pair uses the same request size or thread count and cache settings on both builds.
+All percentages are **changes in time relative to stock glibc 2.44**. Negative values mean faster execution. Each pair uses the same request size or thread count and cache settings on both builds. The three drivers are the unmodified [glibc 2.44 benchtests](https://github.com/bminor/glibc/tree/c3a3a9808ad3ab4a3336836833f83288b672ccbf/benchtests) `bench-malloc-tcache`, `bench-malloc-simple` and `bench-malloc-thread`.
 
 [Summary of all 40 conditions](results/benchmarks.csv) · [Individual paired times](results/paired-times.csv)
 
