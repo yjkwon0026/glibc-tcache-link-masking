@@ -1,98 +1,102 @@
 # Tcache self-sentinels for glibc 2.44
 
-This experimental patch is for 64-bit GNU libc 2.44. It changes only `malloc/malloc.c`, giving each of the 76 tcache bins its own end marker and masking links between entries with a per-thread value.
+This experimental patch changes how glibc marks the end of a thread's list of cached allocations and how it masks pointers between entries. It changes only `malloc/malloc.c`. We tested it on x86-64.
 
-[Download the patch](glibc-2.44-tcache-self-sentinels.patch) · [Threat model](#threat-model) · [Safe-Linking limits](#limits-of-stock-safe-linking) · [Design and limits](#design-and-limits) · [Performance](#performance) · [Test results](#test-results) · [Build and test locally](#build-and-test-locally)
+[Download the patch](glibc-2.44-tcache-self-sentinels.patch) · [How it works](#how-it-works) · [Threat model](#threat-model) · [Performance](#performance) · [Test results](#test-results) · [Build locally](#build-and-test-locally)
 
-On the tested x86-64 host, the four-slot tcache loop took **4.99–7.57% more time** than stock at the default cache limit. With the limit raised to 2 MiB, the same loop took **1.15% more time at 2 KiB** and **2.91% more at 8 KiB**. Both large requests exceed the default limit.
+In the four-slot allocation loop, **1 KiB requests took 5.80% longer** than stock glibc with default settings. With the cache limit raised to 2 MiB for both builds, **2 KiB and 8 KiB requests took 7.40% and 6.20% less time**, respectively. Each comparison had eight matched pairs. These results describe one machine and workload.
 
 > **Security scope**
 >
-> The tests cover allocator behavior and timing. They do not establish resistance to address disclosure or link tampering.
+> The patch aims to limit address disclosure through cached links. The tests measure allocator behavior and timing. They provide no guarantee of address confidentiality or protection against link tampering.
+
+## How it works
+
+The thread cache (tcache) groups freed allocations by size. Each group, called a bin, has a head slot that points to the first entry. Each entry stores a link to its successor.
+
+| Property | Stock glibc 2.44 | Patched glibc 2.44 |
+| --- | --- | --- |
+| Empty bin | The head slot contains `NULL`. | The head slot points to itself. |
+| Last entry | Its decoded link is `NULL`. | Its decoded link points to the bin's head slot, called the sentinel. |
+| Link mask | Derived from the address of each link field. | Derived from the address of the thread-local `tcache` variable. |
+
+The patch initializes all 64 small bins and 12 large bins with their own sentinels. It computes the mask as `(uintptr_t) &tcache >> 12` and caches a copy in thread-local storage (TLS) for insertion at the head. Both copies are cleared after the cache drains. The mask can repeat when a TLS address is reused. Links within a thread share the mask, which does not authenticate them or bind them to a storage location.
+
+For large bins, the patch checks the head before traversing the sorted list. It keeps exact-size lookup and moves large-request lookup and fallback into a separate function. The timing results cover all these changes together.
 
 ## Threat model
 
-ASLR initially hides absolute heap addresses. The goal is to limit what tcache links reveal about those addresses, even when the attacker knows relative distances between chunks.
+Address space layout randomization (ASLR) initially hides absolute heap addresses. We assume an attacker can choose allocation sizes and the order of `malloc` and `free` calls, predict list order and know relative distances between chunks.
 
-| Scope | Assumption |
-| --- | --- |
-| Allocation control | The attacker chooses allocation sizes and the order of `malloc` and `free` calls, and can predict chunk order in each free list. |
-| Multiple chunks | A use-after-free (UAF) bug lets the attacker read and write freed payloads in the same bin or across bins. **Each chunk is accessible through the UAF only while it is in tcache.** |
-| Payload boundaries | Access starts at the `next` field and stops immediately before the next physical chunk's `mchunk_prev_size` field. Both header words are excluded, even if a live allocation's usable size would include the first word. |
-| Excluded memory | The attacker has no direct access to chunk headers, tcache control structures, arena state, the process memory map or arbitrary addresses. |
+- A use-after-free bug allows reads and writes to multiple freed payloads, **each only while that chunk is in tcache**.
+- Access starts at the link field and stops immediately before the next physical chunk's `mchunk_prev_size` field. Both words of the next header are excluded, even when the first would be usable in a live allocation.
+- The attacker has no direct access to chunk headers, cache control structures, arena state, the process memory map or arbitrary addresses.
 
-## Limits of stock Safe-Linking
+### What stock Safe-Linking reveals
 
-In stock glibc 2.44, Safe-Linking combines pointer masking with alignment checks to reduce the risk of pointer hijacking. The `PROTECT_PTR` macro in `malloc/malloc.c` derives the mask from the address of the `next` field by discarding its lowest 12 bits.
+**Terminal links.** When the successor is `NULL`, the stored word equals the link field's address shifted right by 12 bits. This identifies the containing 4 KiB region without knowing chunk spacing. The offset within that region remains unknown.
 
-- **Terminal links expose the mask.** When the successor is `NULL`, the stored word is the position mask itself. This reveals the containing 4 KiB region without any knowledge of chunk spacing. The mask alone does not identify the exact position within that region.
-- **Multiple links share a mask.** The mask changes only at aligned 4 KiB boundaries. On systems with 4 KiB pages, every `next` field on the same page uses the same mask. The granularity stays at 4 KiB even on systems with larger pages.
-- **Known offsets constrain nonterminal links.** When the distance between two linked chunks is known, the mask and successor address both depend on the first chunk's address. If that absolute address is already known, the signed offset alone determines the successor's address in **O(1)** time.
-
-Under the threat model above, the first chunk's absolute address is initially unknown. Given a stored link and a known offset, narrowing the set of possible addresses is **partial disclosure**. Only a single remaining candidate establishes **unique recovery**.
-
-## Design and limits
-
-- **Terminal links** encode the bin's own head slot as a sentinel in place of a null successor. An empty bin points to that same slot.
-- **Nonterminal links** use a thread-specific mask independent of the link position. The design does not bind a stored link to its location or authenticate it. Reuse of the mask within a thread is an integrity limitation.
-
-Initialization derives a 52-bit mask with SipHash-2-4 and stores a copy in thread-local storage (TLS) for head insertion. Both copies are cleared after the cache drains. The patch keeps glibc’s existing large-bin insertion routine. Compared with stock, the measured build adds 8 bytes of TLS and 1,088 bytes of executable code in `.text`.
+**Nonterminal links.** With a known signed distance to the successor, both the successor address and the position mask depend on the same unknown address. A stored word that narrows the possible addresses gives partial disclosure. Unique recovery requires exactly one remaining candidate.
 
 ## Performance
 
-The tables show the **median change in time** against stock glibc 2.44. **Negative values mean less time.** The 2 MiB setting uses `glibc.malloc.tcache_max=2097152`.
+All percentages are **changes in time relative to stock glibc 2.44**. Negative values mean faster execution. Each pair uses the same request size or thread count and cache settings on both builds.
 
-[Download all 26 results (CSV)](results/benchmarks.csv) for median ticks per build, paired quartiles, minimum and maximum changes, and counts of faster pairs.
+[Summary of all 40 conditions](results/benchmarks.csv) · [Individual paired times](results/paired-times.csv)
 
-### Fixed-size requests · `bench-malloc-tcache`
+### Fixed-size requests
 
-| Request | Cache limit | One slot | Four slots |
+`bench-malloc-tcache` alternates allocation and release using either one or four pointer slots. Slot count describes the benchmark loop. The cache capacity stays at the default 16 entries per bin.
+
+| Request | Cache limit | Pairs per loop | One slot | Four slots |
+| --- | --- | ---: | ---: | ---: |
+| 64 B | Default | 4 | +3.13% | +6.02% |
+| 512 B | Default | 4 | −1.28% | +6.30% |
+| 1 KiB | Default | 8 | −1.07% | **+5.80%** |
+| 1 KiB | 2 MiB | 4 | −1.09% | +6.58% |
+| 2 KiB | 2 MiB | 8 | −9.05% | **−7.40%** |
+| 8 KiB | 2 MiB | 8 | −8.41% | **−6.20%** |
+
+At 1 KiB with default settings, all eight four-slot pairs were slower. The one-slot result was less stable, changing from −1.18% in the first round to +3.20% in the repeat. At 2 and 8 KiB every pair was faster in both loops. These larger requests exceed the default cache limit. The measurements use `glibc.malloc.tcache_max=2097152` and do not predict performance with large requests left uncached.
+
+### Batch allocations
+
+`bench-malloc-simple` allocates a batch before freeing it. We tested batches of 25, 100, 400 and 1,600 objects in a single-threaded main arena, a multithreaded main arena and a thread arena. Each condition had four pairs.
+
+| Object size | Cache limit | Median across 12 conditions | Range of condition medians |
 | --- | --- | ---: | ---: |
-| 64 B | Default | −0.62% | +7.57% |
-| 512 B | Default | −1.20% | +4.99% |
-| 1 KiB | Default | −1.18% | +6.71% |
-| 2 KiB | 2 MiB | +6.88% | +1.15% |
-| 8 KiB | 2 MiB | +6.59% | +2.91% |
+| 16 B | Default | −0.13% | −4.60% to +0.50% |
+| 8 KiB | 2 MiB | −0.14% | −3.60% to +0.42% |
 
-At the default limit, the one-slot medians fell by 0.62–1.20%. At 2 KiB and 8 KiB, the medians rose for both loops. These fixed-size requests tell us little about the cost of traversing a list of different sizes.
+The largest reductions at both sizes occurred in the single-threaded main arena with 25 allocations per batch.
 
-### Batch allocations · `bench-malloc-simple`
+### Mixed request sizes
 
-Each allocation requested 16 B with default tunables. Median changes ranged from −2.46% to +0.32% across the three arena modes.
-
-| Allocations per batch | Main arena (single-threaded) | Main arena (multithreaded) | Thread arena |
-| ---: | ---: | ---: | ---: |
-| 25 | −2.46% | −0.11% | −0.29% |
-| 100 | −0.64% | −0.52% | −0.24% |
-| 400 | +0.32% | −0.03% | −0.13% |
-| 1,600 | −0.36% | +0.27% | −0.13% |
-
-### Time per iteration · `bench-malloc-thread`
+`bench-malloc-thread` varies request sizes and measures time per iteration. Each cell summarizes four pairs.
 
 | Threads | Default limit | 2 MiB limit |
 | ---: | ---: | ---: |
-| 1 | −1.98% | −1.87% |
-| 4 | −2.09% | −1.48% |
+| 1 | −0.48% | −0.04% |
+| 4 | −1.45% | −0.96% |
 
-### Measurement conditions
+### How to read the measurements
 
-The three unmodified glibc 2.44 drivers ran on one host. For each matched pair, we calculated `100 × (patched time / stock time − 1)` and then took the median across pairs.
-
-CPU frequency and background activity varied. The 2 KiB four-slot results ranged from −1.45% to +124.94% across pairs. We kept every observation. Small differences may not reproduce on other systems.
+For each pair we calculated `100 × (patched ticks / stock ticks − 1)`, then took the median of those percentages. All observations were retained. The batch summary gives equal weight to each condition median. Small differences may vary with CPU frequency, scheduling and code layout.
 
 <details>
-<summary>Host, build settings and run order</summary>
+<summary>Host, build, run order and CSV fields</summary>
 
-- **Host** — Intel Core i5-13600K, Linux 7.0.0-48-generic x86-64, powersave governor.
-- **Toolchain** — GCC 15.2.0 and GNU ld 2.46. Both builds used the [configuration below](#build-and-test-locally) and their own loader and libc.
-- **Tcache, batch and one-thread runs** — Two rounds on CPUs 10, 4, 6 and 8 yielded eight pairs per setting. We matched stock and patched runs from a four-build rotation by CPU, round and arguments.
-- **Four-thread runs** — The stock and patched builds ran serially on CPUs 2, 4, 6 and 8 in six matched blocks per setting. Each build ran first three times.
+- **Host.** Intel Core i5-13600K, Linux 7.0.0-48-generic x86-64, powersave governor. GCC 15.2.0 and GNU ld 2.46. Both libraries used the [configuration below](#build-and-test-locally).
+- **Libraries.** We rebuilt the allocator object and relinked each library from the same configured tree. The three unmodified glibc 2.44 drivers used the same loader and separate library paths. The patched allocator source matched the source produced by the published diff byte for byte.
+- **Pairing.** Stock and patched libraries participated in a rotation with two other allocator configurations. Each ran once on each of CPUs 2, 4, 6 and 8, on separate physical cores. Single-CPU runs were paired by core and round. Four-thread runs used all four cores serially in four balanced blocks and were paired by block.
+- **Repeats.** After inspecting the initial results, we repeated the default 1 KiB test and the raised-limit 2 and 8 KiB tests in reverse size and scheduling order. Their medians pool all eight pairs. Other conditions use four pairs.
+- **CSV fields.** The driver argument is bytes for fixed-size and batch requests, or a thread count for mixed requests. Numeric cache limits are in bytes. The tcache metrics `simple` and `optimized` denote one and four slots. Batch metric names identify the arena, threading mode and allocation count. Timing values are driver ticks. Quartiles use inclusive interpolation. Each row of the paired CSV covers one metric, so a driver invocation can contribute to several rows.
 
 </details>
 
 ## Test results
 
-The glibc check reported **319 passes, 42 unsupported tests and zero failures**. The [malloc-only summary](results/malloc-check.sum) lists 312 passes and all 42 unsupported tests. The other seven passes came from top-level checks.
+A fresh build from the published patch passed the glibc allocator checks. Running `make subdirs=malloc check` reported **319 passes, 42 unsupported tests and zero failures**. The [malloc-only summary](results/malloc-check.sum) lists 312 passes and all 42 unsupported tests. The other seven passes came from top-level checks. All unsupported cases were huge-page tests with the `malloc-hugetlb2` setting.
 
 The [local test runner](tests/run.sh) passed **all 30 cases** on the patched build.
 
@@ -103,7 +107,7 @@ The [local test runner](tests/run.sh) passed **all 30 cases** on the patched bui
 
 ## Build and test locally
 
-The patch requires 64-bit pointers. Place a fresh GNU libc 2.44 release archive named `glibc-2.44.tar.xz` in the repository root and run each step from there. The tests use the local loader and require no system installation.
+To reproduce the tests on x86-64 Linux, install the glibc build prerequisites, including GCC, GNU Make, GNU Awk and Bison. Place a fresh GNU libc 2.44 release archive named `glibc-2.44.tar.xz` in the repository root and run each step from there. The tests use the local loader and require no system installation.
 
 ### 1. Verify the archive and apply the patch
 
