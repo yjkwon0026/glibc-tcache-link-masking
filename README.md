@@ -18,6 +18,14 @@ A thread cache groups freed chunks into 64 small bins and 12 large bins. Each bi
 | Last entry | The decoded link is `NULL`. | The decoded link points to the bin's head slot, its sentinel. |
 | Mask | The link field's address shifted right by 12 bits. | A nonzero pointer-width value derived once per cache using SipHash-2-4. |
 
+### Why SipHash
+
+The main reason is **compatibility with seccomp filters installed after allocator startup**. An application may allow `getrandom` during startup and block it before worker threads first use tcache. Requesting random bytes for each new cache would introduce a system call at that point. SipHash lets each worker derive its mask in user space from a key obtained at startup.
+
+This avoids a per-cache `getrandom` call. Startup still needs random reads, and the clock read in `random_bits()` can fall back to a system call. A filter that terminates the process on a forbidden startup call leaves no opportunity to handle an error.
+
+### Key and mask lifetime
+
 1. At allocator startup, glibc requests a separate 128-bit key using pointer-sized nonblocking random reads. The double-free marker remains separate. **A short or failed read leaves tcache disabled** for that libc instance. Allocation continues through the arenas.
 2. At cache initialization, the patch hashes one 64-bit word. The low 32 bits come from an atomic counter and the high 32 bits from the clock-based `random_bits()` helper. The clock adds variation. Secrecy depends on the process key. The result is converted to `uintptr_t` and retried if zero.
 3. The cache stores the mask and keeps a thread-local copy for head insertion. Neither the thread pointer nor the cache address is a hash input. Cache hits use the stored mask. Teardown clears both copies after draining the lists.
@@ -114,6 +122,8 @@ On x86-64, [the glibc check summary](results/malloc-check.sum) records **319 pas
 The [local runner](tests/run.sh) passed all 30 cases on x86-64 and the same tests passed under QEMU i386. The [18 lifecycle cases](tests/lifecycle.c) cover cache settings, alignment, thread exit and fork. The [12 large-bin cases](tests/sorted.c) check sorted insertion, equal-size reuse and lookup misses.
 
 The fixed-length helper matched one known vector and 4,096 additional comparisons with libsodium. Separate test builds simulated a failed first key read and a short second read. Both disabled caching and passed the lifecycle test. The x32 library linked. AArch64, ARMv7 and RISC-V 64 checks covered allocator object compilation only.
+
+On x86-64 Linux, a seccomp filter installed after startup terminated a control child with `SIGSYS` on a direct `getrandom` system call. With the same filter active, eight newly created workers initialized and used tcache successfully. The test also checked allocation with caching disabled.
 
 ## Build and test locally
 
