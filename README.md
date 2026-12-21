@@ -1,153 +1,139 @@
-# Tcache TLS page mask and self-sentinels for glibc 2.44
+# SipHash masks and self-sentinels for glibc 2.44 tcache
 
-This experimental patch changes how glibc marks the end of a thread's list of cached allocations and how it masks pointers between entries. It changes only `malloc/malloc.c`. We tested it on x86-64.
+This experimental [patch](glibc-2.44-tcache-siphash.patch) changes how glibc ends each tcache list and encodes the links between freed chunks. It changes only `malloc/malloc.c`.
 
-[Download the patch](glibc-2.44-tcache-self-sentinels.patch) · [How it works](#how-it-works) · [Threat model](#threat-model) · [Address disclosure](#address-disclosure-and-limits) · [Performance](#performance) · [Test results](#test-results) · [Build locally](#build-and-test-locally)
+**The design trades location binding for less direct address disclosure.** The final link no longer stores the 4 KiB region of the freed chunk in plain sight. A single mask now covers all links in one thread cache, so moving an encoded link across regions within that cache preserves its decoded value. The patch does not authenticate links.
 
-In the four-slot allocation loop, **1 KiB requests took 5.80% longer** than stock glibc with default settings. With the cache limit raised to 2 MiB for both builds, **2 KiB and 8 KiB requests took 7.40% and 6.20% less time**, respectively. Each comparison had eight matched pairs. These results describe one machine and workload.
+On one x86-64 host, the default four-slot loop took **6.23–7.64% longer** than stock. With the cache limit raised to 2 MiB, the same loop took **13.50% less time at 2 KiB** and **12.80% less at 8 KiB**. These results cover the whole patch, including changes to large-bin traversal.
 
-> **Security scope**
->
-> The patch aims to limit address disclosure through cached links. The tests measure allocator behavior and timing. They provide no guarantee of address confidentiality or protection against link tampering.
+[Design](#design) · [Threat model](#threat-model) · [Address disclosure and limits](#address-disclosure-and-limits) · [Performance](#performance) · [Test results](#test-results) · [Build and test](#build-and-test-locally)
 
-## How it works
+## Design
 
-The thread cache (tcache) groups freed allocations by size. Each group, called a bin, has a head slot that points to the first entry. Each entry stores a link to its successor.
+A thread cache groups freed chunks into 64 small bins and 12 large bins. Each bin has a head slot. Each cached entry has a `next` field in its payload.
 
 | Property | Stock glibc 2.44 | Patched glibc 2.44 |
 | --- | --- | --- |
-| Empty bin | The head slot contains `NULL`. | The head slot points to itself. |
-| Last entry | Its decoded link is `NULL`. | Its decoded link points to the bin's head slot, called the sentinel. |
-| Link mask | Derived from the address of each link field. | Derived from the address of the thread-local `tcache` variable. |
+| Empty bin | The head contains `NULL`. | The head points to its own slot. |
+| Last entry | The decoded link is `NULL`. | The decoded link points to the bin's head slot, its sentinel. |
+| Mask | The link field's address shifted right by 12 bits. | A nonzero pointer-width value derived once per cache using SipHash-2-4. |
 
-The patch initializes all 64 small bins and 12 large bins with their own sentinels. It computes the mask as `(uintptr_t) &tcache >> 12` and caches a copy in thread-local storage (TLS) for insertion at the head. Both copies are cleared after the cache drains. The mask can repeat when a TLS address is reused. Links within a thread share the mask, which does not authenticate them or bind them to a storage location.
+1. At allocator startup, glibc requests a separate 128-bit key using pointer-sized nonblocking random reads. The double-free marker remains separate. **A short or failed read leaves tcache disabled** for that libc instance. Allocation continues through the arenas.
+2. At cache initialization, the patch hashes one 64-bit word. The low 32 bits come from an atomic counter and the high 32 bits from the clock-based `random_bits()` helper. The clock adds variation. Secrecy depends on the process key. The result is converted to `uintptr_t` and retried if zero.
+3. The cache stores the mask and keeps a thread-local copy for head insertion. Neither the thread pointer nor the cache address is a hash input. Cache hits use the stored mask. Teardown clears both copies after draining the lists.
 
-For large bins, the patch checks the head before traversing the sorted list. It keeps exact-size lookup and moves large-request lookup and fallback into a separate function. The timing results cover all these changes together.
+For large bins, the patch checks the head before traversing the sorted list and keeps exact-size lookup. It moves large-request lookup and fallback into a separate function.
 
 ## Threat model
 
-Address space layout randomization (ASLR) initially hides absolute heap addresses. We assume an attacker can choose allocation sizes and the order of `malloc` and `free` calls, predict list order and know relative distances between chunks.
+Address space layout randomization initially hides absolute addresses. An attacker can choose allocation sizes and the order of `malloc` and `free` calls, predict free-list order and know relative distances between chunks.
 
-- A use-after-free bug allows reads and writes to multiple freed payloads, **each only while that chunk is in tcache**.
-- Access starts at the link field and stops immediately before the next physical chunk's `mchunk_prev_size` field. Both words of the next header are excluded, even when the first would be usable in a live allocation.
+- A use-after-free bug permits reads and writes to multiple freed payloads, **each only while that chunk is in tcache**.
+- Access begins at the link field and ends immediately before the next physical chunk's `mchunk_prev_size` field. Both words of the next header are excluded, even when a live allocation's usable size extends into the first word.
 - The attacker has no direct access to chunk headers, cache control structures, arena state, the process memory map or arbitrary addresses.
 
 ## Address disclosure and limits
 
-The [patch](glibc-2.44-tcache-self-sentinels.patch) removes the direct heap region leak from the last link and breaks the relationship that stock Safe-Linking creates between a link's position and its mask. These conclusions follow from the encoding. The tests have not measured how much address information remains.
+Let `A` be the address of the current `next` field, `E` its stored word and `M` the cached mask.
 
-Let `A` be the address of the entry's `next` field and `E` the word stored there. The patch uses the per-thread mask `M = (uintptr_t) &tcache >> 12`.
+### Terminal links
 
-### Terminal links and direct mask disclosure
+With a `NULL` successor, stock Safe-Linking stores `E = A >> 12`. This identifies the link's 4 KiB region without any knowledge of chunk spacing. The offset within the region remains unknown.
 
-**Stock.** The last entry points to `NULL`, so `E = (A >> 12) XOR 0 = A >> 12`. A single read identifies the 4 KiB region containing the link without any knowledge of chunk spacing. The offset within that region remains unknown.
+With a sentinel at address `S`, the patch stores `E = M XOR S`. Keeping a null successor would expose `M` directly. The sentinel removes that direct disclosure while its absolute address is unknown.
 
-**Patched.** The last entry points to its bin's head slot at address `S`, so `E = M XOR S`. Switching to the TLS mask removes `A >> 12` from the encoding. Keeping `NULL` would expose `M` instead. The sentinel prevents that direct disclosure because the head slot's absolute address is unknown under the threat model.
+### Nonterminal links
 
-### Nonterminal links and address recovery with a known offset
+For a successor at signed offset `Δ`, stock stores `E = (A >> 12) XOR (A + Δ)`. Both operands depend on the same unknown address, even across 4 KiB regions. Narrowing the candidate set is **partial disclosure**. Only a single remaining candidate establishes **unique recovery** of both addresses.
 
-**Stock.** If the signed distance to the successor is `Δ`, then `E = (A >> 12) XOR (A + Δ)`. Both operands depend on the same unknown address `A`. Narrowing the candidate set is **partial disclosure**. Only one remaining candidate establishes **unique recovery** of both addresses.
+The patch stores `E = M XOR (A + Δ)`. Knowing the offset alone no longer reduces this expression to the stock equation in `A`. This change comes from the mask. The sentinel only affects the end of a list.
 
-**Patched.** The stored word is `E = M XOR (A + Δ)`. Knowing the distance between two heap entries does not determine the address of the TLS variable. While `M` remains unknown, the stored word and offset no longer give the stock equation in `A` alone. Only the mask change matters here because the successor is a real entry.
+### Remaining limits
 
-### Mask reuse and tcache poisoning remain concerns
+All bins and address regions of a cache share one mask. Multiple observations can retain information about the relationships between addresses. A fork inherits the key and any live cache. New masks can repeat. The counter can wrap and clock values need not be unique.
 
-Stock links in the same 4 KiB region share a mask. The patch **widens mask reuse** to all bins and regions in one thread. An attacker who learns any heap address by other means can recover `M` from one link. That reveals the 4 KiB region of the TLS variable and allows forged links anywhere in the thread. XORing two stored links cancels `M` and leaves the XOR of their decoded pointers, `P1 XOR P2`. With a known offset, a single pair shows only which bits change when the offset is added, not `P1` itself. Pairs at several chosen offsets can reveal more bits, bounded by the heap span the attacker can arrange. The encoding does not authenticate a link or bind it to its location, so the patch provides no general protection against link replay or tcache poisoning.
-
-### The mask is tied to the libc load address
-
-The `tcache` pointer sits at a fixed offset from the thread pointer. On our glibc 2.44 build, the main and worker thread pointers were at constant offsets from the libc base in 50 of 50 runs on one x86-64 host. A libc address therefore gives `M`. Conversely, one heap address and one stored link give `M`, which gives the libc base. Stock Safe-Linking does not connect these regions.
+SipHash derives the mask once. It does not verify individual links. The design provides no general protection against link replay or tcache poisoning. The tests below cover correctness and timing. They do not quantify residual disclosure or establish address confidentiality.
 
 ## Performance
 
-All percentages are **changes in time relative to stock glibc 2.44**. Negative values mean faster execution. Each pair uses the same request size or thread count and cache settings on both builds. The three drivers are the unmodified [glibc 2.44 benchtests](https://sourceware.org/git/?p=glibc.git;a=tree;f=benchtests;hb=glibc-2.44) `bench-malloc-tcache`, `bench-malloc-simple` and `bench-malloc-thread`. Runs were pinned to separate physical cores under the powersave governor, without a fixed CPU frequency. See [the measurement details](#how-to-read-the-measurements).
+[All 137 conditions](results/benchmarks.csv) · [423 paired metric observations](results/paired-times.csv)
 
-[Summary of all 40 conditions](results/benchmarks.csv) · [Individual paired times](results/paired-times.csv)
+The tables compare elapsed time with stock glibc 2.44. **Positive values mean slower execution.** Each entry is the median of `100 × (patched ticks / stock ticks − 1)` computed within matched pairs. We kept all observations, including the selected repeats.
 
 ### Fixed-size requests
 
-`bench-malloc-tcache` alternates allocation and release using either one or four pointer slots. Slot count describes the benchmark loop. The cache capacity stays at the default 16 entries per bin.
+`bench-malloc-tcache` alternates allocation and release using one or four pointer slots. The number of slots describes the loop. The cache capacity stayed at the default 16 entries per bin.
 
 | Request | Cache limit | Pairs per loop | One slot | Four slots |
 | --- | --- | ---: | ---: | ---: |
-| 64 B | Default | 4 | +3.13% | +6.02% |
-| 512 B | Default | 4 | −1.28% | +6.30% |
-| 1 KiB | Default | 8 | −1.07% | **+5.80%** |
-| 1 KiB | 2 MiB | 4 | −1.09% | +6.58% |
-| 2 KiB | 2 MiB | 8 | −9.05% | **−7.40%** |
-| 8 KiB | 2 MiB | 8 | −8.41% | **−6.20%** |
+| 64 B | Default | 3 | −0.96% | +6.23% |
+| 512 B | Default | 3 | −1.18% | +6.57% |
+| 1 KiB | Default | 3 | +0.24% | +7.64% |
+| 1 KiB | 2 MiB | 3 | −1.53% | +8.35% |
+| 2 KiB | 2 MiB | 3 | −6.94% | −13.50% |
+| 8 KiB | 2 MiB | 6 | −10.21% | −12.80% |
 
-At 1 KiB with default settings, all eight four-slot pairs were slower. The one-slot result was less stable, changing from −1.18% in the first round to +3.20% in the repeat. At 2 and 8 KiB every pair was faster in both loops. These larger requests exceed the default cache limit. The measurements use `glibc.malloc.tcache_max=2097152` and do not predict performance with large requests left uncached.
+The patch took longer in all nine default four-slot pairs. Requests of 2 and 8 KiB exceed the default cache limit. With `glibc.malloc.tcache_max=2097152`, both loops were faster in every pair at those sizes. At 8 KiB one unusually slow stock run prompted a repeat. The four-slot median changed from −9.23% in the first round to −15.95% in the repeat.
 
 ### Batch allocations
 
-`bench-malloc-simple` allocates a batch before freeing it. We tested batches of 25, 100, 400 and 1,600 objects in a single-threaded main arena, a multithreaded main arena and a thread arena. Each condition had four pairs.
+`bench-malloc-simple` allocates and frees batches of 25, 100, 400 and 1,600 objects in three contexts. These are the main arena before and after creating a thread, and a worker's arena. Each of the 12 conditions per size has three pairs at the default cache limit.
 
-| Object size | Cache limit | Median across 12 conditions | Range of condition medians |
-| --- | --- | ---: | ---: |
-| 16 B | Default | −0.13% | −4.60% to +0.50% |
-| 8 KiB | 2 MiB | −0.14% | −3.60% to +0.42% |
-
-The largest reductions at both sizes occurred in the single-threaded main arena with 25 allocations per batch.
+Across ten sizes from 8 B to 4 KiB, the median of the 12 condition medians ranged from **−0.54% to +0.85%**. Individual conditions varied more. For example, batches of 400 objects of 32 B in the single-threaded main arena took 5.12% longer.
 
 ### Mixed request sizes
 
-`bench-malloc-thread` varies request sizes and measures time per iteration. Each cell summarizes four pairs.
+`bench-malloc-thread` varies request sizes and reports time per iteration. The cache limit stayed at its default.
 
-| Threads | Default limit | 2 MiB limit |
-| ---: | ---: | ---: |
-| 1 | −0.48% | −0.04% |
-| 4 | −1.45% | −0.96% |
+| Threads | Pairs | Median change | Range of paired changes |
+| ---: | ---: | ---: | ---: |
+| 1 | 3 | −4.00% | −6.21% to −0.67% |
+| 4 | 3 | −1.43% | −8.50% to +3.25% |
+| 8 | 3 | −1.37% | −1.67% to +0.99% |
+| 16 | 6 | +0.49% | −7.26% to +11.37% |
+| 32 | 6 | −0.87% | −2.37% to +5.30% |
 
-### How to read the measurements
-
-For each pair we calculated `100 × (patched ticks / stock ticks − 1)`, then took the median of those percentages. All observations were retained. The batch summary gives equal weight to each condition median. Small differences may vary with CPU frequency, scheduling and code layout.
+At 16 and 32 threads the median changed sign when we reversed launch order. Neither result establishes a consistent speedup or slowdown. The 32-thread run shared 20 logical CPUs.
 
 <details>
-<summary>Host, build, run order and CSV fields</summary>
+<summary>Build, run order and CSV fields</summary>
 
-- **Host.** Intel Core i5-13600K, Linux 7.0.0-48-generic x86-64, powersave governor. GCC 15.2.0 and GNU ld 2.46. Both libraries used the [configuration below](#build-and-test-locally).
-- **Libraries.** We rebuilt the allocator object and relinked each library from the same configured tree. The three unmodified glibc 2.44 drivers used the same loader and separate library paths. The patched allocator source matched the source produced by the published diff byte for byte.
-- **Pairing.** Stock and patched libraries participated in a rotation with two other allocator configurations. Each ran once on each of CPUs 2, 4, 6 and 8, on separate physical cores. Single-CPU runs were paired by core and round. Four-thread runs used all four cores serially in four balanced blocks and were paired by block.
-- **Repeats.** After inspecting the initial results, we repeated the default 1 KiB test and the raised-limit 2 and 8 KiB tests in reverse size and scheduling order. Their medians pool all eight pairs. Other conditions use four pairs.
-- **CSV fields.** The driver argument is bytes for fixed-size and batch requests, or a thread count for mixed requests. Numeric cache limits are in bytes. The tcache metrics `simple` and `optimized` denote one and four slots. Batch metric names identify the arena, threading mode and allocation count. Timing values are driver ticks. Quartiles use inclusive interpolation. Each row of the paired CSV covers one metric, so a driver invocation can contribute to several rows.
+- Intel Core i5-13600K, Linux 7.0.0-48-generic x86-64, powersave governor, variable frequency, GCC 15.2.0 and GNU ld 2.46.
+- Stock and patched libraries shared the loader, non-allocator objects and three unmodified [glibc 2.44 benchmark drivers](https://sourceware.org/git/?p=glibc.git;a=tree;f=benchtests;hb=glibc-2.44). Only the allocator object changed. The published patch produces the measured source byte for byte.
+- Each build ran once per block. We ran one process at a time, rotating three builds through all launch positions. The CSVs retain the stock and patched runs from each block. They cover 72 launches per build. A single launch can report several metrics.
+- Single-CPU cases used logical CPU 2. The 4, 8, 16 and 32 worker configurations used CPUs 2/4/6/8, 0/2/4/6/8/10/12/13, 0–15 and 0–19 respectively.
+- Each condition had three initial blocks. After inspecting the data, we repeated the 8 KiB fixed-size case and the 16- and 32-thread cases in reverse order for three more blocks each. Small samples, scheduling and code layout limit precision. The benchmarks do not isolate first-cache initialization costs.
+- The argument is a byte count or a thread count. Numeric cache limits are in bytes. For tcache, `simple` and `optimized` mean one and four slots. Each paired row gives the round, CPU set, block, launch positions within the block, driver ticks and percentage change. Quartiles use inclusive interpolation.
 
 </details>
 
 ## Test results
 
-A fresh build from the published patch passed the glibc allocator checks. Running `make subdirs=malloc check` reported **319 passes, 42 unsupported tests and zero failures**. The [malloc-only summary](results/malloc-check.sum) lists 312 passes and all 42 unsupported tests. The other seven passes came from top-level checks. All unsupported cases were huge-page tests with the `malloc-hugetlb2` setting.
+On x86-64, [the glibc check summary](results/malloc-check.sum) records **319 passes, 42 unsupported tests and zero failures**. This includes seven top-level passes and 312 malloc passes. All unsupported cases used the huge-page setting `malloc-hugetlb2`.
 
-The [local test runner](tests/run.sh) passed **all 30 cases** on the patched build.
+The [local runner](tests/run.sh) passed all 30 cases on x86-64 and the same tests passed under QEMU i386. The [18 lifecycle cases](tests/lifecycle.c) cover cache settings, alignment, thread exit and fork. The [12 large-bin cases](tests/sorted.c) check sorted insertion, equal-size reuse and lookup misses.
 
-| Coverage | Cases | Checks |
-| --- | ---: | --- |
-| [Cache lifecycle](tests/lifecycle.c) | 18 | Cache configurations including disabled caching, thread exit, fork and alignment |
-| [All large bins](tests/sorted.c) | 12 | Sorted insertion, equal-size reuse and a lookup miss |
+The fixed-length helper matched one known vector and 4,096 additional comparisons with libsodium. Separate test builds simulated a failed first key read and a short second read. Both disabled caching and passed the lifecycle test. The x32 library linked. AArch64, ARMv7 and RISC-V 64 checks covered allocator object compilation only.
 
 ## Build and test locally
 
-To reproduce the tests on x86-64 Linux, install the glibc build prerequisites, including GCC, GNU Make, GNU Awk and Bison. Place a fresh GNU libc 2.44 release archive named `glibc-2.44.tar.xz` in the repository root and run each step from there. The tests use the local loader and require no system installation.
-
-### 1. Verify the archive and apply the patch
+Start in the repository root on x86-64 Linux with the glibc build prerequisites, including GCC 15, GNU Make, GNU Awk and Bison. Place the GNU libc 2.44 archive here as `glibc-2.44.tar.xz`. These commands use the local loader without installing glibc on the host.
 
 ```sh
+set -e
 echo '37f600f2bef3c5e8300147059568b2a2e40a7ad6ccc65ce942556d49429cc667  glibc-2.44.tar.xz' | sha256sum --check
+echo 'a56159e63f3dd9d5d91621f2c84e190c435c342756c6d0a934e806c03aaec05f  glibc-2.44-tcache-siphash.patch' | sha256sum --check
 tar -xf glibc-2.44.tar.xz
-patch --batch --fuzz=0 -p1 -d glibc-2.44 < glibc-2.44-tcache-self-sentinels.patch
-```
-
-### 2. Build glibc in a separate directory
-
-```sh
+patch --batch --fuzz=0 -p1 -d glibc-2.44 < glibc-2.44-tcache-siphash.patch
 mkdir build
-(cd build && ../glibc-2.44/configure --prefix=/usr --disable-werror CFLAGS="-O2 -g -U_FORTIFY_SOURCE")
+(cd build && ../glibc-2.44/configure --prefix=/usr --disable-werror CC=gcc-15 CFLAGS="-O2 -g -U_FORTIFY_SOURCE")
 make -C build -j16
-```
-
-### 3. Run the glibc and local tests
-
-```sh
 TIMEOUTFACTOR=4 make -C build -j6 subdirs=malloc check
 bash tests/run.sh build
+```
+
+Run the three drivers with their default Makefile arguments from the same directory. The additional cache limits, thread counts and paired schedule are described above.
+
+```sh
+make -C build bench BENCHSET="malloc-tcache malloc-simple malloc-thread"
 ```

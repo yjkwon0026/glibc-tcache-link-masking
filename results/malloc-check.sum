@@ -1,3 +1,15 @@
+		=== glibc tests ===
+
+Running . ...
+PASS: c++-types-check
+PASS: check-installed-headers-c
+PASS: check-installed-headers-cxx
+PASS: check-local-headers
+PASS: check-wrapper-headers
+PASS: link-static-libc
+PASS: lint-makefiles
+
+Running malloc ...
 PASS: malloc/check-abi-libc_malloc_debug
 PASS: malloc/check-installed-headers-c
 PASS: malloc/check-installed-headers-cxx

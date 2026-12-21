@@ -14,8 +14,8 @@
 -   larger pages provide less entropy, although the pointer mangling
 -   still works.  */
 -#define PROTECT_PTR(pos, ptr) \
-+/* Each bin ends at its own head slot.  Mask links with the 4 KiB
-+   page number of the thread-local tcache variable.  */
++/* Each bin ends at its own head slot.  Links share a keyed mask for the
++   lifetime of the cache.  This does not authenticate link positions.  */
 +#if USE_TCACHE
 +# define PROTECT_PTR(pos, ptr) \
 +  ((__typeof (ptr)) (((uintptr_t) (ptr)) ^ tcache->link_mask))
@@ -29,7 +29,7 @@
  
  /*
    The REALLOC_ZERO_BYTES_FREES macro controls the behavior of realloc (p, 0)
-@@ -2721,23 +2720,47 @@
+@@ -2721,24 +2720,48 @@
  {
    uint16_t num_slots[TCACHE_MAX_BINS];
    tcache_entry *entries[TCACHE_MAX_BINS];
@@ -80,13 +80,42 @@
 +   self-reference, acting like an empty/unusable tcache.  */
  static __thread tcache_perthread_struct *tcache =
    (tcache_perthread_struct *) &__tcache_dummy.inactive;
-+
+ 
 +/* TLS copy of link_mask for head insertion.  */
 +static __thread uintptr_t tcache_put_mask;
- 
++
  /* This is the default, and means "check to see if a real tcache
     should be allocated."  */
-@@ -2830,7 +2853,7 @@
+ static __always_inline bool
+@@ -2772,6 +2795,10 @@
+ /* Process-wide key to try and catch a double-free in the same thread.  */
+ static uintptr_t tcache_key;
+ 
++/* Keep the SipHash key separate from the value stored in freed chunks.  */
++static uint64_t tcache_link_key[2];
++static bool tcache_link_key_ready;
++
+ /* The value of tcache_key does not really have to be a cryptographically
+    secure random number.  It only needs to be arbitrary enough so that it does
+    not collide with values present in applications.  If a collision does happen
+@@ -2808,6 +2835,16 @@
+       tcache_key = (tcache_key << 32) | random_bits ();
+ #endif
+     }
++
++  /* Match the existing getrandom request size.  Leave caching disabled
++     if any part of the key is unavailable.  */
++  unsigned char *key = (unsigned char *) tcache_link_key;
++  const size_t step = sizeof (uintptr_t);
++  for (size_t i = 0; i < sizeof (tcache_link_key); i += step)
++    if (__getrandom_nocancel_nostatus_direct (key + i, step, GRND_NONBLOCK)
++	!= step)
++      return;
++  tcache_link_key_ready = true;
+ }
+ 
+ static __always_inline size_t
+@@ -2830,7 +2867,7 @@
  
    if (!mangled)
      {
@@ -95,7 +124,7 @@
        *ep = e;
      }
    else
-@@ -2879,47 +2902,69 @@
+@@ -2879,47 +2916,69 @@
    return tcache_get_n (tc_idx, &tcache->entries[tc_idx], false);
  }
  
@@ -124,8 +153,6 @@
 -  bool mangled = false;
 -  tcache_entry *te;
 -  entry = tcache_location_large (chunksize (chunk), tc_idx, &mangled, &te);
--
--  return tcache_put_n (chunk, tc_idx, entry, mangled);
 +  tcache_entry **head = &(tcache->entries[tc_idx]);
 +  __asm__ ("" : "+r" (head));
 +  tcache_entry *te = *head;
@@ -146,7 +173,8 @@
 +    }
 +  while (te != (tcache_entry *) head
 +	 && __glibc_unlikely (chunksize (mem2chunk (te)) < nb));
-+
+ 
+-  return tcache_put_n (chunk, tc_idx, entry, mangled);
 +  tcache_put_n (chunk, tc_idx, tep, true);
  }
  
@@ -157,15 +185,12 @@
 -  bool mangled = false;
 -  tcache_entry *te;
 -  entry = tcache_location_large (nb, tc_idx, &mangled, &te);
--
--  if (te == NULL || nb != chunksize (mem2chunk (te)))
 +  tcache_entry **head = &(tcache->entries[tc_idx]);
 +  __asm__ ("" : "+r" (head));
 +  tcache_entry *te = *head;
 +  if (te == (tcache_entry *) head)
-     return NULL;
- 
--  return tcache_get_n (tc_idx, entry, mangled);
++    return NULL;
++
 +  if (__glibc_likely (chunksize (mem2chunk (te)) >= nb))
 +    return chunksize (mem2chunk (te)) == nb
 +           ? tcache_get_n (tc_idx, head, false) : NULL;
@@ -178,10 +203,12 @@
 +    }
 +  while (te != (tcache_entry *) head
 +	 && __glibc_unlikely (chunksize (mem2chunk (te)) < nb));
-+
+ 
+-  if (te == NULL || nb != chunksize (mem2chunk (te)))
 +  if (te == (tcache_entry *) head || nb != chunksize (mem2chunk (te)))
-+    return NULL;
-+
+     return NULL;
+ 
+-  return tcache_get_n (tc_idx, entry, mangled);
 +  return tcache_get_n (tc_idx, tep, true);
 +}
 +
@@ -196,7 +223,7 @@
  }
  
  static void tcache_init (mstate av);
-@@ -2935,11 +2980,12 @@
+@@ -2935,11 +2994,12 @@
  
        /* The tcache itself isn't encoded, but the chain is.  */
        tcache_entry **tep = & tcache->entries[tc_idx];
@@ -210,7 +237,7 @@
  	     && ((csize = chunksize (mem2chunk (te))) < nb
  		 || (csize == nb
  	             && !PTR_IS_ALIGNED (te, alignment))))
-@@ -2949,7 +2995,7 @@
+@@ -2949,7 +3009,7 @@
            mangled = true;
          }
  
@@ -219,7 +246,7 @@
  	  && csize == nb
  	  && PTR_IS_ALIGNED (te, alignment))
  	return tcache_get_n (tc_idx, tep, mangled);
-@@ -2966,9 +3012,10 @@
+@@ -2966,9 +3026,10 @@
    for (size_t tc_idx = 0; tc_idx < TCACHE_MAX_BINS; ++tc_idx)
      {
        size_t cnt = 0;
@@ -231,7 +258,7 @@
  	   tmp = REVEAL_PTR (tmp->next), ++cnt)
  	{
  	  if (cnt >= mp_.tcache_count)
-@@ -3003,19 +3050,23 @@
+@@ -3003,31 +3064,91 @@
       heap for coalescing.  */
    for (i = 0; i < TCACHE_MAX_BINS; ++i)
      {
@@ -257,11 +284,82 @@
    p = mem2chunk (tcache_tmp);
    _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
  }
-@@ -3045,8 +3096,13 @@
+ 
+-/* Initialize tcache.  In the rare case there isn't any memory available,
+-   later calls will retry initialization.  */
++static inline void
++tcache_sipround (uint64_t v[4])
++{
++  v[0] += v[1];
++  v[1] = stdc_rotate_left (v[1], 13) ^ v[0];
++  v[0] = stdc_rotate_left (v[0], 32);
++  v[2] += v[3];
++  v[3] = stdc_rotate_left (v[3], 16) ^ v[2];
++  v[0] += v[3];
++  v[3] = stdc_rotate_left (v[3], 21) ^ v[0];
++  v[2] += v[1];
++  v[1] = stdc_rotate_left (v[1], 17) ^ v[2];
++  v[2] = stdc_rotate_left (v[2], 32);
++}
++
++/* SipHash-2-4 for one 64-bit message word, followed by the length block.  */
++static uint64_t
++tcache_siphash (uint64_t message)
++{
++  uint64_t v[4] =
++    {
++      tcache_link_key[0] ^ UINT64_C (0x736f6d6570736575),
++      tcache_link_key[1] ^ UINT64_C (0x646f72616e646f6d),
++      tcache_link_key[0] ^ UINT64_C (0x6c7967656e657261),
++      tcache_link_key[1] ^ UINT64_C (0x7465646279746573)
++    };
++  const uint64_t blocks[] = { message, UINT64_C (8) << 56 };
++  for (int i = 0; i < 2; ++i)
++    {
++      v[3] ^= blocks[i];
++      tcache_sipround (v);
++      tcache_sipround (v);
++      v[0] ^= blocks[i];
++    }
++  v[2] ^= 0xff;
++  for (int i = 0; i < 4; ++i)
++    tcache_sipround (v);
++  return v[0] ^ v[1] ^ v[2] ^ v[3];
++}
++
++/* A 32-bit counter works on targets without 64-bit atomics.  Clock bits
++   diversify new caches across fork and counter wrap.  Only the key
++   needs to be secret.  */
++static uintptr_t
++tcache_link_mask (void)
++{
++  static uint32_t sequence;
++  uintptr_t mask;
++  do
++    {
++      uint32_t n = atomic_fetch_add_relaxed (&sequence, 1);
++      mask = tcache_siphash (((uint64_t) random_bits () << 32) | n);
++    }
++  while (mask == 0);
++  return mask;
++}
++
++/* Initialize the cache once, leaving it disabled on failure.  */
+ static void
+ tcache_init (mstate av)
+ {
+   /* Set this unconditionally to avoid infinite loops.  */
+   tcache_set_disabled ();
+-  if (mp_.tcache_count == 0)
++  if (mp_.tcache_count == 0 || !tcache_link_key_ready)
+     return;
+ 
+   size_t bytes = sizeof (tcache_perthread_struct);
+@@ -3045,8 +3166,13 @@
    else
      {
        memset (tcache, 0, bytes);
-+      tcache->link_mask = (uintptr_t) &tcache >> 12;
++      tcache->link_mask = tcache_link_mask ();
 +      tcache_put_mask = tcache->link_mask;
        for (int i = 0; i < TCACHE_MAX_BINS; i++)
 -	tcache->num_slots[i] = mp_.tcache_count;
@@ -272,7 +370,7 @@
      }
  }
  
-@@ -3108,16 +3164,11 @@
+@@ -3108,16 +3234,11 @@
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
          {
@@ -291,7 +389,7 @@
      }
  #endif
  
-@@ -3530,7 +3581,7 @@
+@@ -3530,7 +3651,7 @@
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
  	{
