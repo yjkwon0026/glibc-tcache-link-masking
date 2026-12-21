@@ -1,12 +1,19 @@
-From 9a5d47889f2486bc314995986527ef9436d44402 Mon Sep 17 00:00:00 2001
+From ee589d76da1c5df5dbc77bdc1c979577c35212ff Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Tue, 22 Dec 2026 02:15:23 +0900
+Date: Tue, 22 Dec 2026 02:21:10 +0900
 Subject: [PATCH 2/2] malloc: Specialize large tcache bin insertion and lookup
 
-Handle the first entry before walking the sorted list.  This lets
-insertion at the head and exact-size removal from the head use the
-plain head slot directly.  Both paths can pass a constant to the
-splice helpers indicating whether the slot is encoded.
+This optimization depends on the self-referential sentinels and
+per-cache link helpers introduced in patch 1.  The shared large-bin
+walk in that patch must track whether it stopped at a plain head
+slot or an encoded link inside a cached entry.
+
+Check the head first in both insertion and lookup.  Insert at the
+head if the bin is empty or the new size is at most the first
+entry's size.  Remove an exact-size head hit directly.  Otherwise,
+when the first entry is smaller, walk the encoded links using the
+cache mask.  Each path can pass a constant to the splice helpers
+indicating whether its slot is encoded.
 
 Keep equal sizes in last-in, first-out order and leave a nonmatching
 entry in the bin.  Stop each walk at the bin's own sentinel.  Move

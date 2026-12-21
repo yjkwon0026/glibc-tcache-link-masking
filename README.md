@@ -1,6 +1,6 @@
 # Per-cache masks and self-referential sentinels for glibc 2.44
 
-This experimental series changes how the allocator represents links in all 76 tcache bins. The first patch works on its own. The second changes how large bins are searched and updated. Keeping them separate lets reviewers measure the cost of the representation and the benefit of the large-bin code independently.
+This experimental series changes how the allocator represents links in all 76 tcache bins. **Patch 1 works on its own. Patch 2 requires patch 1.** It optimizes large-bin insertion and lookup using the self-referential sentinels and per-cache link helpers introduced in patch 1. Compare Common with stock to measure the first patch, then Split with Common to measure the additional effect of the optimization.
 
 | Stage | What to apply | Behavior |
 | --- | --- | --- |
