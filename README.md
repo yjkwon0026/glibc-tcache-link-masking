@@ -1,16 +1,18 @@
 # Per-cache masks and self-referential sentinels for glibc 2.44
 
-This experimental series changes how the allocator represents links in all 76 tcache bins. **Patch 1 works on its own. Patch 2 requires patch 1.** It optimizes large-bin insertion and lookup using the self-referential sentinels and per-cache link helpers introduced in patch 1. Compare Common with stock to measure the first patch, then Split with Common to measure the additional effect of the optimization.
+This series replaces Safe-Linking in all 76 tcache bins with a per-cache mask and a self-referential sentinel for each bin. It applies to the `glibc-2.44` release tag at `c3a3a9808ad3ab4a3336836833f83288b672ccbf`.
+
+**Patch 1 works on its own. Patch 2 requires patch 1.** Compare Common with stock to measure the representation change and Split with Common to measure the extra effect of specializing insertion and lookup in large tcache bins.
 
 | Stage | What to apply | Behavior |
 | --- | --- | --- |
 | Stock | GNU libc 2.44 release | Safe-Linking and NULL termination |
-| Common | [1/2 · Per-cache masks and sentinels](patches/0001-malloc-Use-per-tcache-masks-and-self-referential-sentinels.patch) | New link representation with shared large-bin traversal |
-| Split | [2/2 · Large-bin insertion and lookup](patches/0002-malloc-Specialize-large-tcache-bin-insertion-and-lookup.patch) after 1/2 | Separate head checks and sorted walks, with an out-of-line fallback for large requests in malloc |
+| Common | [1/2 · Per-cache masks and sentinels](patches/0001-malloc-Use-per-tcache-masks-and-self-referential-sentinels.patch) | New link representation with a shared walk for large tcache bins |
+| Split | [2/2 · Insertion and lookup in large tcache bins](patches/0002-malloc-Specialize-large-tcache-bin-insertion-and-lookup.patch) after 1/2 | Separate head checks and sorted walks, with an out-of-line fallback for large requests in malloc |
 
 ## Representation and limits
 
-ASLR hides absolute addresses in the model. An attacker can choose allocation sizes and the order of allocations and frees, predict free-list order and know relative distances. A use-after-free bug permits reading and writing multiple payloads, each only while that chunk is in tcache. Access starts at the link and ends immediately before the next physical chunk's `mchunk_prev_size`. The model excludes headers, allocator control data, memory maps and arbitrary addresses.
+ASLR hides absolute addresses in the model. An attacker can choose allocation sizes and the order of allocations and frees, predict free-list order and know relative distances. A use-after-free bug permits reading and writing multiple payloads, each only while that chunk is in tcache. Access starts at the link and ends immediately before the next physical chunk's `mchunk_prev_size`. This excludes both header words even when a live allocation can use the first one. The model also excludes allocator control data, arena state, memory maps and arbitrary addresses.
 
 Let `A` be the address of the entry's next field, `D` the signed distance from that field to a successor, `S` the address of the bin's head slot and `M` the cache mask.
 
@@ -32,7 +34,7 @@ Let `A` be the address of the entry's next field, `D` the signed distance from t
 - **A failed or short key read disables tcache for this libc instance for its lifetime.** This includes transient EAGAIN. Allocation continues through the arenas. There is no retry.
 - Cache creation derives a nonzero pointer-width mask using SipHash-2-4 with a 32-bit sequence number and a cached ID. NPTL uses the thread descriptor's TID, the Hurd uses its PID and the generic fallback uses zero. Lazy initialization needs no additional system calls for mask derivation. Fork copies the key, counter and calling thread's cache. Masks may repeat.
 - The cache owns the mask. Head insertion reads a TLS copy. Explicit link helpers take the mask as an argument. Shutdown switches to the disabled dummy, drains the saved cache with its own mask and clears both copies.
-- Both stages use the same empty GNU assembly register constraint in `tcache_bin_head`. Compiler and architecture effects are possible. Patch 2 preserves size order, exact matches and last-in, first-out reuse among equal sizes.
+- The empty GNU assembly constraint in `tcache_bin_head` encourages the compiler to reuse the head address for the sentinel comparison and the update. It applies to small tcache bin lookups in `malloc` and `calloc` and to the insertion and lookup walks for large tcache bins. Its effect can depend on the compiler and architecture. Patch 2 preserves size order, exact matches and last-in, first-out reuse among equal sizes.
 
 ## Space costs on x86-64
 
@@ -45,7 +47,7 @@ Let `A` be the address of the entry's next field, `D` the signed distance from t
 | malloc.os .text, bytes | 22,902 | 23,478 | 23,350 |
 | RELR relocation targets | 1,095 | 1,095 | 1,095 |
 
-The live cache is allocated lazily. The chunk sizes include allocator rounding. The two dummy caches reside in writable zero-initialized storage and need no added head relocations.
+The live cache is allocated lazily. The chunk sizes include allocator rounding. Stock overlaps the two dummy caches in a read-only union. The new layout gives each dummy its own head slots. Initializing the self-references at startup avoids extra head relocations and leaves the storage writable.
 
 ## Performance
 
@@ -70,14 +72,14 @@ Measurements used the three unchanged glibc 2.44 drivers on one Intel Core i5-13
 | Batch, median of 96 conditions | +0.22% | +0.00% | -0.44% |
 | Mixed sizes, 16 workers | +0.45% | +2.28% | +2.04% |
 
-- **bench-malloc-tcache** ran on CPUs 0, 2, 4, 6, 8 and 10. Two blocks each covered all six launch orders, giving 12 pairs per size. The pooled default value spans 36 pairs at 64, 512 and 1024 bytes. The larger requests used `glibc.malloc.tcache_max=2097152`. The default limit excludes those requests.
-- **bench-malloc-simple** used the same CPUs and six orders for each power-of-two request size from 8 through 1024 bytes. The batch row takes the median across 96 per-condition medians. Each condition has six matched pairs.
-- **bench-malloc-thread** ran with 16 workers on CPUs 0–15, with six matched pairs. These samples characterize one machine and configuration.
+- **bench-malloc-tcache** ran six processes concurrently, one pinned to each of six P-cores (CPUs 0, 2, 4, 6, 8 and 10). Two blocks each covered all six launch orders, giving 12 pairs per size. The pooled default value spans 36 pairs at 64, 512 and 1024 bytes. The larger requests used `glibc.malloc.tcache_max=2097152`. The default limit excludes those requests.
+- **bench-malloc-simple** used the same CPUs and six orders for each power-of-two request size from 8 through 1024 bytes. Each condition contributes one result, the median of six paired changes. The batch row gives the median across all 96 conditions.
+- **bench-malloc-thread** measured time per iteration at the default cache limit with 16 workers on CPUs 0–15 and six matched pairs. These samples characterize one machine and configuration.
 - The paired CSV records all three times from each group in the driver's native timing units. Each group shares a CPU set, argument, block, metric and cache limit. The summaries include pair counts, faster counts and ranges.
 
 The second patch reduced the repeated large-hit times in every four-slot pair at both raised sizes. It also changed code generation for small requests. On this build Common saves and restores `%rbx` on the small malloc hit and Split does not. The timings include such effects and do not isolate the fallback attribute, interior traversal or missed lookups.
 
-The 16-worker results went the other way. Split took longer than Common in five of six pairs. The batch figure rounds to zero against stock, with individual condition medians ranging from -5.45% to +3.04%. The tests do not establish an overall throughput improvement.
+The 16-worker results went the other way. Split took longer than Common in five of six pairs. The batch figure rounds to zero against stock, with individual condition medians ranging from -5.45% to +3.04%. The largest slowdown occurred in the single-threaded main arena with batches of 25 allocations of 1 KiB. The tests do not establish an overall throughput improvement.
 
 ## Validation
 
@@ -92,9 +94,9 @@ Patch 1 registers four tests in `malloc/Makefile` under `tests-internal`. Run `m
 
 The allocator and key test include the same private `malloc/tcache-key.h`. The simulated reader affects only the test executable. The separate startup check below exercises the actual libc initialization path.
 
-Both stages passed the [lifecycle and sorted-bin checks](tests/run.sh) across 18 cache configurations and all 12 large bins on x86-64. [Early allocation checks](tests/early.sh) covered eight configurations including preinit, constructors and a new libc namespace. [Startup tests](tests/startup.py) covered six count settings and six simulated key-read failures per stage. A post-startup [seccomp check](tests/seccomp.c) passed with caching enabled and disabled.
+Separate out-of-tree tests passed at both stages. The [lifecycle and sorted-bin checks](tests/run.sh) covered 18 cache configurations and all 12 large bins on x86-64. [Early allocation checks](tests/early.sh) covered eight configurations including preinit, constructors and a new libc namespace. [Startup tests](tests/startup.py) covered six count settings and six simulated key-read failures per stage. A post-startup [seccomp check](tests/seccomp.c) passed with caching enabled and disabled.
 
-The [glibc malloc check summary](results/malloc-check.sum) was identical for each stage, with 316 passes, 42 unsupported tests and no failures in the malloc subdirectory. Including seven top-level checks, [each full invocation](results/check-totals.txt) reported 323 passes, 42 unsupported tests and no failures. The early allocation tests also passed in a static build. The performance data above come from the builds before test integration. For each patched stage the rebuilt library matched the timed library in `.rodata`, `.data.rel.ro` and `.relr.dyn`. Moving the helpers to a private header changed only 17 assertion line numbers in `.text`. All reported results here are for Linux x86-64.
+The [glibc malloc check summary](results/malloc-check.sum) was identical for each stage, with 316 passes, 42 unsupported tests and no failures in the malloc subdirectory. Including seven top-level checks, [each full invocation](results/check-totals.txt) reported 323 passes, 42 unsupported tests and no failures. The early allocation tests also passed in a static build. The performance data above come from the builds before test integration. For each patched stage the rebuilt library matched the timed library in `.rodata`, `.data.rel.ro` and `.relr.dyn`. Only 17 assertion line numbers changed in `.text`. All results are for Linux x86-64. We did not run `build-many-glibcs.py` or verify the Hurd and generic ID paths for this revision.
 
 ## Build and test
 

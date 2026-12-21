@@ -1,58 +1,64 @@
-From fab80d7083ce4ef78d0eae28d1c6ebb81362f0db Mon Sep 17 00:00:00 2001
+From 4998eed1fc01f2170be811790046c31dd9078284 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Tue, 22 Dec 2026 02:32:23 +0900
+Date: Tue, 22 Dec 2026 02:37:48 +0900
 Subject: [PATCH 1/2] malloc: Use per-tcache masks and self-referential
  sentinels
 
-A NULL successor in a tcache list exposes the region of its link
-field.  A known distance to a non-NULL successor relates both
-operands of the Safe-Linking expression to the same address.
+For a NULL successor, Safe-Linking reveals the 4 KiB region of the
+link field.  For other links a known distance to the successor
+relates both operands of the encoding to one address.
 
-Use each bin's head slot as its end marker.  Encode entry links
-with a mask shared by the cache.  Pass the owning cache's mask to
-the link helpers explicitly, including when draining a saved cache
-after disabling the current one.  Keep the heads unencoded and
-retain the shared sorted walk for large bins.
+Use a mask per thread cache to decouple the encoding from the link
+address.  Encoding NULL would expose the mask itself, so end each
+list at the address of its head slot.  Keep the head unencoded and
+point it at itself when the bin is empty.  This removes the direct
+disclosure at the cost of position dependence.  A link copied within
+a cache retains its decoded value across 4 KiB regions.  Alignment
+and double-free checks still apply.
 
-Set up the inactive and disabled heads in a loop at allocator
-startup.  Both dummy caches have zero slot counts.  The heads
-remain writable after initialization.  Keep the head address in
-a register for the sentinel comparison and head update.
+The inactive and disabled dummy caches now have separate sets of
+self-referential heads.  Initialize them at startup to avoid adding
+a relocation for each head.  This leaves the dummy caches writable.
 
-Read a separate 128-bit key after applying the tcache count tunable.
-Skip these reads when the count is zero.  A failed or short read
-leaves tcache disabled for this libc instance, without a retry.
+Freed entries contain the double-free marker tcache_key.  Obtain a
+separate 128-bit key with getrandom after applying the count tunable
+so glibc.malloc.tcache_count=0 skips the extra reads.  Leave caching
+disabled after a failed or short read, without retrying.
 
-Derive a nonzero pointer-width mask with SipHash-2-4 at cache
-creation.  Combine a 32-bit sequence number with the cached TID
-on NPTL, the PID on the Hurd or zero on other targets.  This needs
-no new system calls during lazy cache initialization.  Keep a TLS
-copy for head insertion and clear both copies after draining the
-cache at thread exit.
+Derive a nonzero pointer-width mask once per cache with SipHash-2-4.
+Pair a 32-bit counter with the cached thread ID on NPTL, the cached
+process ID on the Hurd or zero elsewhere.  This avoids new system
+calls for mask derivation after a sandbox may have taken effect.
+A fork copies the key, counter and calling thread's cache.  Masks
+can repeat.
 
-This removes the direct disclosure of the last link's region.
-It loses position dependence within each cache.  Moving an encoded
-link within that cache preserves its decoded value.  The alignment
-and double-free checks remain in place.
+Head insertion uses a TLS copy to avoid loading the mask through
+the cache pointer.  At thread exit the current pointer already
+refers to the disabled dummy, so drain the saved cache with its own
+mask before clearing both copies.
 
-Register four internal malloc tests.  Exercise empty and populated
-bins, thread shutdown, disabled caching and large-bin ordering.
-Share the key reader and SipHash implementation in a private header
-so a test can supply short reads, errors and a known input without
-changing libc's entropy source.
+A register constraint in tcache_bin_head encourages the compiler
+to reuse the head address for the sentinel check and head update.
+This applies to small tcache bin lookups in malloc and calloc and
+to the shared walk for large tcache bins.
+
+Add four internal tests for bin reuse and thread exit, disabled
+caching, sorted large tcache bins and key initialization.  A private
+header lets the key test substitute a reader and check the same
+SipHash implementation against a reference vector.
 ---
  malloc/Makefile                     |  14 ++-
  malloc/arena.c                      |   5 +
- malloc/malloc.c                     | 170 +++++++++++++++++++---------
+ malloc/malloc.c                     | 171 +++++++++++++++++++---------
  malloc/tcache-key.h                 |  87 ++++++++++++++
  malloc/tst-malloc-tcache-disabled.c |  42 +++++++
- malloc/tst-malloc-tcache-key.c      |  82 ++++++++++++++
+ malloc/tst-malloc-tcache-key.c      |  82 +++++++++++++
  malloc/tst-malloc-tcache-large.c    |  77 +++++++++++++
  malloc/tst-malloc-tcache-sentinel.c |  72 ++++++++++++
  sysdeps/generic/malloc-machine.h    |   5 +
  sysdeps/mach/hurd/malloc-machine.h  |   3 +
- sysdeps/nptl/malloc-machine.h       |   3 +
- 11 files changed, 505 insertions(+), 55 deletions(-)
+ sysdeps/nptl/malloc-machine.h       |   4 +
+ 11 files changed, 507 insertions(+), 55 deletions(-)
  create mode 100644 malloc/tcache-key.h
  create mode 100644 malloc/tst-malloc-tcache-disabled.c
  create mode 100644 malloc/tst-malloc-tcache-key.c
@@ -60,7 +66,7 @@ changing libc's entropy source.
  create mode 100644 malloc/tst-malloc-tcache-sentinel.c
 
 diff --git a/malloc/Makefile b/malloc/Makefile
-index 72aa77a..e1ef4ee 100644
+index 72aa77af..e1ef4ee6 100644
 --- a/malloc/Makefile
 +++ b/malloc/Makefile
 @@ -90,9 +90,15 @@ tests += \
@@ -105,7 +111,7 @@ index 72aa77a..e1ef4ee 100644
  tst-malloc-usable-threaded-main-ENV = $(malloc-check-env)
  tst-malloc-usable-threaded-worker-ENV = $(malloc-check-env)
 diff --git a/malloc/arena.c b/malloc/arena.c
-index 1ed419a..166ba01 100644
+index 1ed419a3..166ba011 100644
 --- a/malloc/arena.c
 +++ b/malloc/arena.c
 @@ -241,15 +241,18 @@ TUNABLE_CALLBACK_FNDECL (set_tcache_count, size_t)
@@ -139,7 +145,7 @@ index 1ed419a..166ba01 100644
  
    if (mp_.hp_pagesize > 0 && mp_.hp_pagesize <= heap_max_size ())
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 8fe8b18..2f1c5dd 100644
+index 8fe8b183..2421905b 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -312,21 +312,8 @@ verify (PTRDIFF_MAX <= SIZE_MAX / 2);
@@ -399,7 +405,7 @@ index 8fe8b18..2f1c5dd 100644
  	  if (cnt >= mp_.tcache_count)
  	    malloc_printerr ("free(): too many chunks detected in tcache");
  	  if (__glibc_unlikely (misaligned_mem (tmp)))
-@@ -3002,33 +3034,55 @@ tcache_thread_shutdown (void)
+@@ -3002,33 +3034,56 @@ tcache_thread_shutdown (void)
    /* Free all of the entries and the tcache itself back to the arena
       heap for coalescing.  */
    for (i = 0; i < TCACHE_MAX_BINS; ++i)
@@ -421,7 +427,8 @@ index 8fe8b18..2f1c5dd 100644
  	}
      }
  
-+  /* Clear both copies after draining and before releasing the cache.  */
++  /* Use volatile stores so the compiler cannot discard either clear
++     when the cache is freed and the thread exits.  */
 +  *(volatile uintptr_t *) &tcache_put_mask = 0;
 +  *(volatile uintptr_t *) &tcache_tmp->link_mask = 0;
    p = mem2chunk (tcache_tmp);
@@ -460,7 +467,7 @@ index 8fe8b18..2f1c5dd 100644
  
    size_t bytes = sizeof (tcache_perthread_struct);
    if (av)
-@@ -3043,11 +3097,16 @@ tcache_init (mstate av)
+@@ -3043,11 +3098,16 @@ tcache_init (mstate av)
        tcache_set_disabled ();
      }
    else
@@ -479,7 +486,7 @@ index 8fe8b18..2f1c5dd 100644
  }
  
  #else  /* !USE_TCACHE */
-@@ -3107,10 +3166,11 @@ __libc_malloc (size_t bytes)
+@@ -3107,10 +3167,11 @@ __libc_malloc (size_t bytes)
        size_t tc_idx = csize2tidx (nb);
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
@@ -493,7 +500,7 @@ index 8fe8b18..2f1c5dd 100644
        else
          {
  	  tc_idx = large_csize2tidx (nb);
-@@ -3529,10 +3589,12 @@ __libc_calloc (size_t n, size_t elem_size)
+@@ -3529,10 +3590,12 @@ __libc_calloc (size_t n, size_t elem_size)
        size_t tc_idx = csize2tidx (nb);
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
@@ -510,7 +517,7 @@ index 8fe8b18..2f1c5dd 100644
  	  tc_idx = large_csize2tidx (nb);
 diff --git a/malloc/tcache-key.h b/malloc/tcache-key.h
 new file mode 100644
-index 0000000..7084c64
+index 00000000..7084c648
 --- /dev/null
 +++ b/malloc/tcache-key.h
 @@ -0,0 +1,87 @@
@@ -603,7 +610,7 @@ index 0000000..7084c64
 +#endif /* MALLOC_TCACHE_KEY_H */
 diff --git a/malloc/tst-malloc-tcache-disabled.c b/malloc/tst-malloc-tcache-disabled.c
 new file mode 100644
-index 0000000..df8f924
+index 00000000..df8f9247
 --- /dev/null
 +++ b/malloc/tst-malloc-tcache-disabled.c
 @@ -0,0 +1,42 @@
@@ -651,7 +658,7 @@ index 0000000..df8f924
 +#include <support/test-driver.c>
 diff --git a/malloc/tst-malloc-tcache-key.c b/malloc/tst-malloc-tcache-key.c
 new file mode 100644
-index 0000000..c7eb859
+index 00000000..c7eb8593
 --- /dev/null
 +++ b/malloc/tst-malloc-tcache-key.c
 @@ -0,0 +1,82 @@
@@ -739,7 +746,7 @@ index 0000000..c7eb859
 +#include <support/test-driver.c>
 diff --git a/malloc/tst-malloc-tcache-large.c b/malloc/tst-malloc-tcache-large.c
 new file mode 100644
-index 0000000..5a9310d
+index 00000000..5a9310d8
 --- /dev/null
 +++ b/malloc/tst-malloc-tcache-large.c
 @@ -0,0 +1,77 @@
@@ -822,7 +829,7 @@ index 0000000..5a9310d
 +#include <support/test-driver.c>
 diff --git a/malloc/tst-malloc-tcache-sentinel.c b/malloc/tst-malloc-tcache-sentinel.c
 new file mode 100644
-index 0000000..19da584
+index 00000000..19da5840
 --- /dev/null
 +++ b/malloc/tst-malloc-tcache-sentinel.c
 @@ -0,0 +1,72 @@
@@ -899,7 +906,7 @@ index 0000000..19da584
 +
 +#include <support/test-driver.c>
 diff --git a/sysdeps/generic/malloc-machine.h b/sysdeps/generic/malloc-machine.h
-index 424c5af..1924b1f 100644
+index 424c5aff..1924b1f1 100644
 --- a/sysdeps/generic/malloc-machine.h
 +++ b/sysdeps/generic/malloc-machine.h
 @@ -21,8 +21,13 @@
@@ -917,7 +924,7 @@ index 424c5af..1924b1f 100644
  #endif
  
 diff --git a/sysdeps/mach/hurd/malloc-machine.h b/sysdeps/mach/hurd/malloc-machine.h
-index 35f9d03..26ac354 100644
+index 35f9d032..26ac3543 100644
 --- a/sysdeps/mach/hurd/malloc-machine.h
 +++ b/sysdeps/mach/hurd/malloc-machine.h
 @@ -30,7 +30,10 @@
@@ -932,14 +939,15 @@ index 35f9d03..26ac354 100644
  
  #endif /* !defined(_MALLOC_MACHINE_H) */
 diff --git a/sysdeps/nptl/malloc-machine.h b/sysdeps/nptl/malloc-machine.h
-index 8ecf77a..22df508 100644
+index 8ecf77ae..3040a631 100644
 --- a/sysdeps/nptl/malloc-machine.h
 +++ b/sysdeps/nptl/malloc-machine.h
-@@ -21,7 +21,10 @@
+@@ -21,7 +21,11 @@
  #define _MALLOC_MACHINE_H
  
  #include <atomic.h>
  #include <libc-lock.h>
++
 +/* The thread descriptor already holds the kernel TID.  */
 +#define TCACHE_MASK_CONTEXT() atomic_load_relaxed (&THREAD_SELF->tid)
 +

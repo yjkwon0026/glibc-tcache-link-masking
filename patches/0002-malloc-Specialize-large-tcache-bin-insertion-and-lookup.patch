@@ -1,46 +1,39 @@
-From e8bb495a82ceeedb2bafbed5418ec177f0f3a24d Mon Sep 17 00:00:00 2001
+From b06da2839559f75ff66b1ae3ed720ef6c292a323 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Tue, 22 Dec 2026 02:32:23 +0900
+Date: Tue, 22 Dec 2026 02:37:48 +0900
 Subject: [PATCH 2/2] malloc: Specialize large tcache bin insertion and lookup
 
-This optimization depends on the self-referential sentinels and
-per-cache link helpers introduced in patch 1.  The shared large-bin
-walk in that patch must track whether it stopped at a plain head
-slot or an encoded link inside a cached entry.
+The shared walk for large tcache bins tracks whether it stopped at
+a plain head slot or an encoded link in a cached entry.  Separate
+the head case from the rest of the walk so each caller can tell the
+splice helpers at compile time which kind of slot to update.
 
-Check the head first in both insertion and lookup.  Insert at the
-head if the bin is empty or the new size is at most the first
-entry's size.  Remove an exact-size head hit directly.  Otherwise,
-when the first entry is smaller, walk the encoded links using the
-cache mask.  Each path can pass a constant to the splice helpers
-indicating whether its slot is encoded.
+Insert at the head of an empty bin or before an equal or larger
+entry.  On lookup, remove an exact head match and stop if the head
+is too large.  Only a smaller head requires walking encoded links.
+Both walks stop at the bin's own head slot and preserve LIFO reuse
+among equal sizes.
 
-Keep equal sizes in last-in, first-out order and leave a nonmatching
-entry in the bin.  Stop each walk at the bin's own sentinel.  Move
-large-bin lookup and its allocation fallback out of __libc_malloc
-to keep the small-bin return path separate.  The calloc path still
-clears the returned allocation.
+Move large tcache bin lookup and its fallback out of __libc_malloc
+to keep the common small request path short.  With GCC 15.2 on
+x86-64 this also avoids saving and restoring %rbx on a hit in a
+small tcache bin.
 
-This trades a shared walk for separate insertion and lookup loops.
-It leaves the link representation, mask lifetime and startup policy
-from the preceding patch unchanged.
-
-On an x86-64 Core i5-13600K with GCC 15.2, this reduced median
-four-slot time in bench-malloc-tcache by 19.96% at 2 KiB and
-20.67% at 8 KiB relative to patch 1, with tcache_max raised to
-2 MiB.  Each size had 12 matched pairs.  The default four-slot
-loop took 2.10% less time across 36 pairs at 64, 512 and 1024
-bytes.  The generated small-bin malloc path no longer saves and
-restores %rbx on this build.
+On a Core i5-13600K, the four-slot loop in bench-malloc-tcache took
+19.96% less time per iteration at 2 KiB and 20.67% less at 8 KiB
+than with the shared walk.  These are median paired changes with
+glibc.malloc.tcache_max set to 2 MiB (12 pairs per size).  At the
+default limit the change was -2.10% across 36 pairs at 64, 512 and
+1024 bytes.  The timings include the effect of outlining the fallback.
 ---
- malloc/malloc.c | 85 ++++++++++++++++++++++++++++---------------------
- 1 file changed, 49 insertions(+), 36 deletions(-)
+ malloc/malloc.c | 86 ++++++++++++++++++++++++++++---------------------
+ 1 file changed, 50 insertions(+), 36 deletions(-)
 
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 2f1c5dd..38ec5de 100644
+index 2421905b..560a9699 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
-@@ -2906,51 +2906,69 @@ tcache_bin_head (size_t tc_idx)
+@@ -2906,51 +2906,70 @@ tcache_bin_head (size_t tc_idx)
    __asm__ ("" : "+r" (head));
    return head;
  }
@@ -109,8 +102,9 @@ index 2f1c5dd..38ec5de 100644
 -  if (te == (tcache_entry *) &tcache->entries[tc_idx]
 -      || nb != chunksize (mem2chunk (te)))
 +  if (__glibc_likely (chunksize (mem2chunk (te)) >= nb))
-+    return chunksize (mem2chunk (te)) == nb
-+           ? tcache_get_n (tc_idx, head, false) : NULL;
++    return (chunksize (mem2chunk (te)) == nb
++	    ? tcache_get_n (tc_idx, head, false)
++	    : NULL);
 +
 +  tcache_entry **tep;
 +  do
@@ -140,7 +134,7 @@ index 2f1c5dd..38ec5de 100644
  
  static void tcache_init (mstate av);
  
-@@ -3171,14 +3189,9 @@ __libc_malloc (size_t bytes)
+@@ -3172,14 +3191,9 @@ __libc_malloc (size_t bytes)
  	  if (*head != (tcache_entry *) head)
  	    return tcache_get_n (tc_idx, head, false);
  	}
