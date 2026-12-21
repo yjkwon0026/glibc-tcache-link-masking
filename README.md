@@ -4,7 +4,7 @@ This [experimental patch](glibc-2.44-tcache-cached-tid.patch) changes how glibc 
 
 **The final link no longer directly identifies the freed chunk's 4 KiB region.** All links in a cache share a mask, so the encoding loses Safe-Linking's distinction between storage regions. The patch does not authenticate links.
 
-On one x86-64 host, the default four-slot loop took **7.29% to 9.32% longer** than stock. With the cache limit raised to 2 MiB, the same loop took **9.43% less time at 2 KiB** and **12.48% less at 8 KiB**. These results cover the full patch, including large-bin changes.
+On one x86-64 host, the default four-slot loop took **3.48% longer than stock** across 18 paired measurements. A separate serial check measured **3.34%** overhead. The median time change relative to the previous cached-TID patch was **−2.64%**.
 
 [Design](#design) · [Threat model](#threat-model) · [Address disclosure and limits](#address-disclosure-and-limits) · [Performance](#performance) · [Test results](#test-results) · [Build and test](#build-and-test-locally)
 
@@ -21,7 +21,7 @@ A thread cache holds 64 small bins and 12 large bins. Each bin has a head slot. 
 ### Key and mask lifetime
 
 1. At **allocator startup**, request a 128-bit SipHash key separate from `tcache_key`, the double-free marker stored in freed chunks. Each extra `getrandom` call matches the marker's length and `GRND_NONBLOCK` flag. This adds two 8-byte calls on x86-64 or four 4-byte calls on i686.
-2. At **cache creation**, hash one 64-bit word. The low 32 bits come from a process-wide relaxed atomic counter. The upper 32 bits come from the platform context below. Convert the result to `uintptr_t` and advance the counter again if the result is zero. Only the process key needs to be secret.
+2. At **cache creation**, hash one 64-bit word. The low 32 bits come from a process-wide relaxed atomic counter. The upper 32 bits come from the platform context below. Convert the result to `uintptr_t` and advance the counter again if the result is zero. The counter and cached ID need no secrecy.
 3. **Cache the result** in the tcache structure and keep a thread-local copy for head insertion. Cache hits reuse the saved mask. Teardown clears both copies after draining the lists.
 
 The common code in `malloc/malloc.c` gets its platform context from the existing `malloc-machine.h` headers. No cache address or TLS address enters the message.
@@ -31,6 +31,12 @@ The common code in `malloc/malloc.c` gets its platform context from the existing
 | `nptl/malloc-machine.h` | Cached kernel thread ID | A relaxed load reads the thread descriptor's `tid` field. |
 | `mach/hurd/malloc-machine.h` | Cached process ID | Internal `__getpid()` reads the PID that the Hurd fork path refreshes. Threads share this PID. |
 | `generic/malloc-machine.h` | Zero | The sequence alone distinguishes successive attempts until wrap. |
+
+### Cache operations
+
+The allocator keeps the head-slot address in a register for the sentinel comparison and head update. The shared `tcache_bin_head` helper uses an empty GNU assembly constraint. On this GCC 15 x86-64 build the small-bin hit in `malloc` took 31 instructions through the first return, down from 32 in the previous patch. The generated `free` instructions were unchanged.
+
+When splicing a list, the allocator can copy an encoded link directly between entries because both use the same mask. Head slots hold plain pointers. Initialization sets every count, head and mask explicitly, so it skips a separate zeroing pass over the cache.
 
 The patch also changes sorted large-bin insertion and lookup. It checks the head first, preserves exact-size lookup and moves large-request handling into a separate function.
 
@@ -66,65 +72,58 @@ A copied link retains its decoded value across regions in the same cache. Multip
 
 ## Performance
 
-[137 condition summaries](results/benchmarks.csv) · [548 paired metric observations](results/paired-times.csv)
+[156 comparison summaries](results/benchmarks.csv) · [856 paired measurements](results/paired-times.csv)
 
-Each condition has four matched pairs. For each pair we computed `100 × (patched ticks / stock ticks − 1)`. Tables show the median of those four changes. **Positive values mean slower execution.** All runs are included.
+We measured three builds of glibc 2.44 on one Intel Core i5-13600K. **Stock** is the unmodified release. The **previous patch** is [commit `c753f5d`](https://github.com/yjkwon0026/glibc-tcache-siphash-self-sentinels/tree/c753f5d64ea3f85a6fbae66c1469857f304bf712), which already uses the counter and cached TID. **Patched** is the version in this repository. We ran the previous patch again alongside the current build.
+
+Each percentage is the median of paired changes in time, calculated as `100 × (variant ticks / reference ticks − 1)`. Positive values mean slower execution. Each comparison uses its own reference. We retained all observations, including outliers.
 
 ### Fixed-size requests
 
-`bench-malloc-tcache` alternates allocation and release using one or four pointer slots. The number of slots describes the loop. The default capacity stayed at 16 entries per bin.
+`bench-malloc-tcache` uses one or four pointer slots in its allocation loop. The default cache capacity stayed at 16 entries per bin. Each row covers six matched groups, one per physical performance core. The first two timing columns show the cost of the full patch. The last column measures the optimization directly.
 
-| Request | Cache limit | One slot | Four slots |
-| --- | --- | ---: | ---: |
-| 64 B | Default | −0.58% | +9.32% |
-| 512 B | Default | −2.19% | +7.29% |
-| 1 KiB | Default | −1.62% | +8.97% |
-| 1 KiB | 2 MiB | −1.55% | +8.65% |
-| 2 KiB | 2 MiB | −5.44% | −9.43% |
-| 8 KiB | 2 MiB | −5.17% | −12.48% |
+| Request | Cache limit | One slot vs stock | Four slots vs stock | Four slots vs previous patch |
+| --- | --- | ---: | ---: | ---: |
+| 64 B | Default | −1.48% | +3.97% | −1.67% |
+| 512 B | Default | −1.99% | +2.74% | −4.56% |
+| 1 KiB | Default | +1.30% | +6.76% | −0.63% |
+| 1 KiB | 2 MiB | −2.06% | +5.64% | −1.12% |
+| 2 KiB | 2 MiB | −8.10% | −12.39% | −0.01% |
+| 8 KiB | 2 MiB | −8.58% | −11.94% | −0.04% |
 
-All 12 default four-slot pairs were slower. The one-slot results were more variable. For example, at 1 KiB with the raised limit, one pair changed by −26.94% and the median was −1.55%. We retained that pair. At 2 and 8 KiB, both loops were faster in every pair with `glibc.malloc.tcache_max=2097152`. Both sizes exceed the default cache limit.
+Across the 18 default four-slot groups, the current patch was faster than the previous patch in **15 of 18** and slower than stock in **17 of 18**. The pooled median overhead against stock was **+3.48%** for the current patch and **+7.43%** for the previous patch. The direct median change between patches was **−2.64%**. The 2 KiB and 8 KiB gains over stock were already present in the previous patch. Both sizes exceed the default cache limit.
 
-### Batch allocations
+**Serial check.** We repeated the three default sizes on CPU 2, twice per size. The current patch took **3.34% longer than stock** and **2.83% less time than the previous patch** across these six groups. The current patch was faster than the previous patch in all six. The main and serial results are separate.
 
-`bench-malloc-simple` allocates and frees batches of 25, 100, 400 and 1,600 objects in the main arena before and after creating a thread, and in a worker's arena. The cache limit stayed at its default. Each row summarizes the 12 condition medians for one size.
+Some pairs varied widely. At 64 B in the main run, the current patch took 79.48% longer than the previous patch in one four-slot comparison. In the serial run, an unusually slow previous-patch measurement at 512 B gave a change of −43.85%. The other five serial comparisons ranged from −3.19% to −1.56%.
 
-| Request | Median across conditions | Range across conditions |
-| --- | ---: | ---: |
-| 8 B | +0.16% | −4.17% to +2.61% |
-| 16 B | +0.00% | −1.86% to +0.72% |
-| 32 B | −0.07% | −5.21% to +2.46% |
-| 64 B | +0.10% | −3.37% to +1.24% |
-| 128 B | −0.15% | −1.54% to +1.41% |
-| 256 B | −0.34% | −4.63% to +2.93% |
-| 512 B | +0.07% | −1.86% to +1.58% |
-| 1 KiB | −0.28% | −2.09% to +3.63% |
-| 2 KiB | −0.03% | −1.58% to +1.76% |
-| 4 KiB | −0.27% | −1.69% to +4.53% |
+### Batch allocations and mixed sizes
 
-### Mixed request sizes
+Both drivers below compare **the current patch with the previous patch** at the default cache limit. These measurements quantify the effect of the optimization. They provide no direct estimate of overhead against stock.
 
-`bench-malloc-thread` varies request sizes at the default cache limit. The range shows the smallest and largest of the four paired changes at each thread count.
+`bench-malloc-simple` covered eight request sizes from 8 B through 1 KiB, four batch sizes and three arena settings. Across these 96 conditions the median of the condition medians was **−0.06%**, with a range of −2.13% to +2.51%.
 
-| Threads | Median change | Range of paired changes |
-| ---: | ---: | ---: |
-| 1 | +1.06% | +0.62% to +3.68% |
-| 4 | +0.63% | −0.33% to +1.81% |
-| 8 | +0.52% | −0.52% to +4.39% |
-| 16 | +0.57% | −3.07% to +3.06% |
-| 32 | −0.26% | −4.41% to +3.26% |
+`bench-malloc-thread` varies request sizes. Each main setting ran in four paired blocks. The 32-thread case shared 20 logical CPUs.
 
-Every configuration above one thread had both faster and slower runs. The 32-thread configuration shared 20 logical CPUs.
+| Threads | Median vs previous patch | Range of paired changes | Faster pairs |
+| ---: | ---: | ---: | ---: |
+| 1 | −3.44% | −3.76% to +3.58% | 3/4 |
+| 4 | −2.03% | −2.38% to −0.72% | 4/4 |
+| 8 | −1.03% | −1.50% to +0.36% | 3/4 |
+| 16 | −0.06% | −3.73% to +4.79% | 2/4 |
+| 32 | +1.30% | −1.21% to +6.04% | 2/4 |
+
+A separate follow-up at 32 threads gave **+1.00%** across eight pairs, ranging from −2.89% to +7.14%. Each version was faster in four pairs.
 
 <details>
-<summary>Build, launch order and CSV fields</summary>
+<summary>Environment, schedules and CSV fields</summary>
 
-- Intel Core i5-13600K, Linux 7.0.0-48-generic x86-64, powersave governor, variable frequency, GCC 15.2.0 and GNU ld 2.46.
-- Both glibc 2.44 libraries ran with the same loader, libm and three unmodified [glibc benchmark drivers](https://sourceware.org/git/?p=glibc.git;a=tree;f=benchtests;hb=glibc-2.44). Rebuilding the stock allocator against the candidate build's other objects produced identical stock `.text` and `.rodata` sections.
-- We ran 168 processes serially, 84 per build. Each setting had four pairs. We alternated which build ran first, giving each build two first runs. A single process can report multiple metrics.
-- Single-CPU cases used CPU 2. The 4, 8, 16 and 32 worker configurations used CPUs 2/4/6/8, 0/2/4/6/8/10/12/13, 0–15 and 0–19 respectively.
-- Arguments are byte counts or thread counts. Numeric cache limits are bytes. For tcache, `simple` and `optimized` mean one and four slots. Each paired row records the CPU set, block, launch positions, driver ticks and percentage change. Quartiles use inclusive interpolation.
-- These results measure the entire patch on one shared host. Some checks ran on CPU 18 during single-CPU measurements. They do not isolate mask derivation, first-cache setup or the cost of disabling tcache after a failed key read. Four pairs give limited precision.
+- Linux 7.0.0-48-generic x86-64, powersave governor, variable frequency, GCC 15.2.0 and GNU ld 2.46. All builds used the same loader, libm and three unmodified [glibc 2.44 benchmark drivers](https://sourceware.org/git/?p=glibc.git;a=tree;f=benchtests;hb=glibc-2.44).
+- The `main` schedule used 244 launches. For fixed sizes and batches, six processes ran concurrently on logical CPUs 0, 2, 4, 6, 8 and 10. The fixed-size tests used all six orders of the three builds per setting. The batch comparison balanced the two orders across cores.
+- The thread driver ran alone. Each version started first in half the blocks. The 1, 4, 8, 16 and 32 worker cases used CPUs 2, 2/4/6/8, 0/2/4/6/8/10/12/13, 0–15 and 0–19 respectively.
+- The `serial` schedule used 18 launches on CPU 2 in two opposite orders per size. The current patch ran second in each group. The `repeat` schedule used 16 launches for the 32-thread follow-up.
+- The CSV files label the builds `stock`, `c753f5d` and `patched`. Arguments are byte counts or thread counts. Numeric cache limits are bytes. For the tcache driver, `simple` and `optimized` name the one-slot and four-slot loops. Blocks and launch positions start at one. A launch can contribute several metrics and comparisons.
+- This shared host and the small samples limit precision. The timings include compiler and code placement effects. They do not isolate mask derivation, first-cache setup or the cost of disabling tcache after a failed key read.
 
 </details>
 
@@ -138,7 +137,7 @@ The [x86-64 glibc check summary](results/malloc-check.sum) records **319 passes,
 | Linux AArch64, PowerPC64LE, RISC-V 64 and s390x | 30 cases passed per ABI under QEMU. |
 | Linux ARMv7 hard float | Stock and patched libraries each passed 41 cases under QEMU with valid ARMv7 cache limits. |
 | Linux x32 | Library linked. The host kernel and QEMU rejected the loader. |
-| GNU Hurd x86-64 | Static and shared allocator objects compiled. Full linking and runtime behavior remain unverified. |
+| GNU Hurd x86-64 | Static and shared allocator objects compiled with a warning about the predefined `__GLIBC__` macro. Full linking and runtime behavior remain unverified. |
 
 The [local tests](tests/run.sh) cover [cache settings, alignment, thread exit and fork](tests/lifecycle.c) and [sorted insertion, equal-size reuse and lookup misses](tests/sorted.c). ARMv7 uses 12 adjusted size ranges and 11 additional in-range checks alongside 18 lifecycle cases.
 
@@ -153,12 +152,12 @@ Start in the repository root on x86-64 Linux with GCC 15, GNU Make, GNU Awk, Bis
 ```sh
 set -e
 echo '37f600f2bef3c5e8300147059568b2a2e40a7ad6ccc65ce942556d49429cc667  glibc-2.44.tar.xz' | sha256sum --check
-echo '10599ce2764553e93ae1f48d31237288b7f52abc41f37792b1597e91c1167fc6  glibc-2.44-tcache-cached-tid.patch' | sha256sum --check
+echo 'fd762e90080a87e8c1db834b54db8bde9c15e12d14ee06068cc419a253727f23  glibc-2.44-tcache-cached-tid.patch' | sha256sum --check
 tar -xf glibc-2.44.tar.xz
 patch --batch --fuzz=0 -p1 -d glibc-2.44 < glibc-2.44-tcache-cached-tid.patch
 mkdir build
 (cd build && ../glibc-2.44/configure --prefix=/usr --disable-werror CC=gcc-15 CFLAGS="-O2 -g -U_FORTIFY_SOURCE")
-make -C build -j16
+make -C build -j8
 TIMEOUTFACTOR=4 make -C build -j6 subdirs=malloc check
 bash tests/run.sh build
 ```
