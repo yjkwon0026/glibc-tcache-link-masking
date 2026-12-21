@@ -1,51 +1,42 @@
-From 4998eed1fc01f2170be811790046c31dd9078284 Mon Sep 17 00:00:00 2001
+From a9c536eb3664a496f2646fadfa8e831f3e083050 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Tue, 22 Dec 2026 02:37:48 +0900
+Date: Tue, 22 Dec 2026 02:54:20 +0900
 Subject: [PATCH 1/2] malloc: Use per-tcache masks and self-referential
  sentinels
 
-For a NULL successor, Safe-Linking reveals the 4 KiB region of the
-link field.  For other links a known distance to the successor
-relates both operands of the encoding to one address.
+Safe-Linking exposes the link's 4 KiB region when the successor is
+NULL.  For other links, a known offset to the successor ties both
+operands of the encoding to the same address.
 
-Use a mask per thread cache to decouple the encoding from the link
-address.  Encoding NULL would expose the mask itself, so end each
-list at the address of its head slot.  Keep the head unencoded and
-point it at itself when the bin is empty.  This removes the direct
-disclosure at the cost of position dependence.  A link copied within
-a cache retains its decoded value across 4 KiB regions.  Alignment
-and double-free checks still apply.
+XOR each successor with a per-cache mask independent of the link's
+location.  Encoding NULL would expose the mask, so use the address
+of the bin's head slot as the end marker.  An empty head points to
+itself.  Copying a link within a cache now preserves its decoded
+value across 4 KiB regions.  Alignment and double-free checks remain.
 
-The inactive and disabled dummy caches now have separate sets of
-self-referential heads.  Initialize them at startup to avoid adding
-a relocation for each head.  This leaves the dummy caches writable.
+Give the inactive and disabled dummy caches separate writable heads.
+Initialize them at startup to avoid a relocation per head.
 
-Freed entries contain the double-free marker tcache_key.  Obtain a
-separate 128-bit key with getrandom after applying the count tunable
-so glibc.malloc.tcache_count=0 skips the extra reads.  Leave caching
-disabled after a failed or short read, without retrying.
+Freed entries expose tcache_key.  Read a separate 128-bit key with
+getrandom unless glibc.malloc.tcache_count is zero.  A failed or
+short read disables caching for the lifetime of this libc instance.
 
-Derive a nonzero pointer-width mask once per cache with SipHash-2-4.
-Pair a 32-bit counter with the cached thread ID on NPTL, the cached
-process ID on the Hurd or zero elsewhere.  This avoids new system
-calls for mask derivation after a sandbox may have taken effect.
-A fork copies the key, counter and calling thread's cache.  Masks
-can repeat.
+Derive a nonzero mask with SipHash-2-4 from a 32-bit counter and a
+cached ID (TID on NPTL, PID on the Hurd, zero elsewhere).  This
+avoids a system call at cache creation.  Fork copies the key,
+counter and calling thread's cache, so masks can repeat.
 
-Head insertion uses a TLS copy to avoid loading the mask through
-the cache pointer.  At thread exit the current pointer already
-refers to the disabled dummy, so drain the saved cache with its own
-mask before clearing both copies.
+A TLS copy avoids a dependent load on head insertion.  In
+tcache_bin_head, a register constraint encourages the compiler
+to reuse the head address for comparison and update.  This affects
+small tcache bin lookups in malloc and calloc and the shared walk
+for large tcache bins.
 
-A register constraint in tcache_bin_head encourages the compiler
-to reuse the head address for the sentinel check and head update.
-This applies to small tcache bin lookups in malloc and calloc and
-to the shared walk for large tcache bins.
+Shutdown switches to the disabled dummy before draining the saved
+cache.  Use the saved cache's mask, then clear both copies.
 
-Add four internal tests for bin reuse and thread exit, disabled
-caching, sorted large tcache bins and key initialization.  A private
-header lets the key test substitute a reader and check the same
-SipHash implementation against a reference vector.
+Add internal tests for reuse and shutdown, disabled caching, sorted
+large tcache bins and key initialization.
 ---
  malloc/Makefile                     |  14 ++-
  malloc/arena.c                      |   5 +

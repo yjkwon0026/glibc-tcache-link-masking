@@ -1,30 +1,29 @@
-From b06da2839559f75ff66b1ae3ed720ef6c292a323 Mon Sep 17 00:00:00 2001
+From 029a1742e34e021d97124fd1e1f3199a7b15afef Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Tue, 22 Dec 2026 02:37:48 +0900
+Date: Tue, 22 Dec 2026 02:54:20 +0900
 Subject: [PATCH 2/2] malloc: Specialize large tcache bin insertion and lookup
 
-The shared walk for large tcache bins tracks whether it stopped at
-a plain head slot or an encoded link in a cached entry.  Separate
-the head case from the rest of the walk so each caller can tell the
-splice helpers at compile time which kind of slot to update.
+The shared walk tracks whether it stopped at an unencoded head
+slot or an encoded link.  Handle the head separately so the
+compiler knows which kind of slot each splice updates.
 
-Insert at the head of an empty bin or before an equal or larger
-entry.  On lookup, remove an exact head match and stop if the head
-is too large.  Only a smaller head requires walking encoded links.
-Both walks stop at the bin's own head slot and preserve LIFO reuse
-among equal sizes.
+Walk encoded links only if the first entry is smaller than the
+target.  Both walks use the head slot as the end marker.  Insert
+before equal sizes and remove the first exact match to retain
+LIFO order.
 
-Move large tcache bin lookup and its fallback out of __libc_malloc
-to keep the common small request path short.  With GCC 15.2 on
-x86-64 this also avoids saving and restoring %rbx on a hit in a
-small tcache bin.
+Move large tcache bin lookup and its fallback out of __libc_malloc.
+With GCC 15.2 on x86-64 this avoids saving and restoring %rbx on
+hits in small tcache bins.
 
-On a Core i5-13600K, the four-slot loop in bench-malloc-tcache took
+On a Core i5-13600K, the four-slot bench-malloc-tcache loop took
 19.96% less time per iteration at 2 KiB and 20.67% less at 8 KiB
-than with the shared walk.  These are median paired changes with
-glibc.malloc.tcache_max set to 2 MiB (12 pairs per size).  At the
-default limit the change was -2.10% across 36 pairs at 64, 512 and
-1024 bytes.  The timings include the effect of outlining the fallback.
+than with the shared walk (glibc.malloc.tcache_max set to 2 MiB,
+12 pairs per size).  At the default limit it took 2.10% less
+across 36 pairs at 64, 512 and 1024 bytes.  With 16 workers,
+bench-malloc-thread took 2.04% longer per iteration than with the
+shared walk at the default limit (six pairs).  These median changes
+include the effect of outlining.
 ---
  malloc/malloc.c | 86 ++++++++++++++++++++++++++++---------------------
  1 file changed, 50 insertions(+), 36 deletions(-)
