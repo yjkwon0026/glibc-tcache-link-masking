@@ -2,7 +2,7 @@
 
 This experimental patch changes how glibc marks the end of a thread's list of cached allocations and how it masks pointers between entries. It changes only `malloc/malloc.c`. We tested it on x86-64.
 
-[Download the patch](glibc-2.44-tcache-self-sentinels.patch) · [How it works](#how-it-works) · [Threat model](#threat-model) · [Performance](#performance) · [Test results](#test-results) · [Build locally](#build-and-test-locally)
+[Download the patch](glibc-2.44-tcache-self-sentinels.patch) · [How it works](#how-it-works) · [Threat model](#threat-model) · [Address disclosure](#address-disclosure-and-limits) · [Performance](#performance) · [Test results](#test-results) · [Build locally](#build-and-test-locally)
 
 In the four-slot allocation loop, **1 KiB requests took 5.80% longer** than stock glibc with default settings. With the cache limit raised to 2 MiB for both builds, **2 KiB and 8 KiB requests took 7.40% and 6.20% less time**, respectively. Each comparison had eight matched pairs. These results describe one machine and workload.
 
@@ -32,11 +32,27 @@ Address space layout randomization (ASLR) initially hides absolute heap addresse
 - Access starts at the link field and stops immediately before the next physical chunk's `mchunk_prev_size` field. Both words of the next header are excluded, even when the first would be usable in a live allocation.
 - The attacker has no direct access to chunk headers, cache control structures, arena state, the process memory map or arbitrary addresses.
 
-### What stock Safe-Linking reveals
+## Address disclosure and limits
 
-**Terminal links.** When the successor is `NULL`, the stored word equals the link field's address shifted right by 12 bits. This identifies the containing 4 KiB region without knowing chunk spacing. The offset within that region remains unknown.
+The [patch](glibc-2.44-tcache-self-sentinels.patch) removes the direct heap region leak from the last link and breaks the relationship that stock Safe-Linking creates between a link's position and its mask. These conclusions follow from the encoding. The tests have not measured how much address information remains.
 
-**Nonterminal links.** With a known signed distance to the successor, both the successor address and the position mask depend on the same unknown address. A stored word that narrows the possible addresses gives partial disclosure. Unique recovery requires exactly one remaining candidate.
+Let `A` be the address of the entry's `next` field and `E` the word stored there. The patch uses the per-thread mask `M = (uintptr_t) &tcache >> 12`.
+
+### Terminal links and direct mask disclosure
+
+**Stock.** The last entry points to `NULL`, so `E = (A >> 12) XOR 0 = A >> 12`. A single read identifies the 4 KiB region containing the link without any knowledge of chunk spacing. The offset within that region remains unknown.
+
+**Patched.** The last entry points to its bin's head slot at address `S`, so `E = M XOR S`. Switching to the TLS mask removes `A >> 12` from the encoding. Keeping `NULL` would expose `M` instead. The sentinel prevents that direct disclosure because the head slot's absolute address is unknown under the threat model.
+
+### Nonterminal links and address recovery with a known offset
+
+**Stock.** If the signed distance to the successor is `Δ`, then `E = (A >> 12) XOR (A + Δ)`. Both operands depend on the same unknown address `A`. Narrowing the candidate set is **partial disclosure**. Only one remaining candidate establishes **unique recovery** of both addresses.
+
+**Patched.** The stored word is `E = M XOR (A + Δ)`. Knowing the distance between two heap entries does not determine the address of the TLS variable. While `M` remains unknown, the stored word and offset no longer give the stock equation in `A` alone. Only the mask change matters here because the successor is a real entry.
+
+### Mask reuse and tcache poisoning remain concerns
+
+Stock links in the same 4 KiB region share a mask. The patch **widens mask reuse** to all bins and regions in one thread. Observations of multiple links can therefore remain correlated. The encoding does not authenticate a link or bind it to its location, so the patch provides no general protection against link replay or tcache poisoning.
 
 ## Performance
 
