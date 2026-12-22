@@ -10,11 +10,19 @@ This series replaces Safe-Linking in all 76 tcache bins with a per-cache mask an
 | Common | [1/2 · Per-cache masks and sentinels](patches/0001-malloc-Use-per-tcache-masks-and-self-referential-sentinels.patch) | New link representation with a shared walk for large tcache bins |
 | Split | [2/2 · Insertion and lookup in large tcache bins](patches/0002-malloc-Specialize-large-tcache-bin-insertion-and-lookup.patch) after 1/2 | Separate head checks and sorted walks, with an out-of-line fallback for large requests in malloc |
 
+## Threat model
+
+Address space layout randomization (ASLR) initially hides absolute addresses. The attacker chooses allocation sizes and the order of `malloc` and `free` calls, predicts the order of chunks in each free list and may know the signed offsets between chunks.
+
+- A use-after-free bug allows reads and writes to multiple freed payloads, **each only while that chunk is in tcache**.
+- Access starts at the `next` field and stops immediately before the next physical chunk's `mchunk_prev_size`. Both words of the next header are excluded, even when a live allocation's usable size extends into the first word.
+- The attacker has no direct access to chunk headers, tcache control structures, arena state, the process memory map or arbitrary addresses.
+
 ## Representation and limits
 
-ASLR hides absolute addresses in the model. An attacker can choose allocation sizes and the order of allocations and frees, predict free-list order and know relative distances. A use-after-free bug permits reading and writing multiple payloads, each only while that chunk is in tcache. Access starts at the link and ends immediately before the next physical chunk's `mchunk_prev_size`. This excludes both header words even when a live allocation can use the first one. The model also excludes allocator control data, arena state, memory maps and arbitrary addresses.
+### One stored link
 
-Let `A` be the address of the entry's next field, `D` the signed distance from that field to a successor, `S` the address of the bin's head slot and `M` the cache mask.
+Let `A` be the address of the entry's `next` field, `D` the signed offset from that field to its successor, `S` the address of the bin's head slot and `M` the cache mask.
 
 | Entry | Stock stored word | Patched stored word |
 | --- | --- | --- |
@@ -23,9 +31,23 @@ Let `A` be the address of the entry's next field, `D` the signed distance from t
 
 **Terminal links.** Stock exposes the link's 4 KiB region even when distances are unknown. The sentinel removes that direct disclosure. An empty head holds its own address. Heads remain unencoded.
 
-**Nonterminal links.** Under stock Safe-Linking, a known distance relates both operands to the same unknown address. Narrowing the candidates represents partial disclosure. Unique recovery requires a single remaining candidate. The new encoding introduces a separate cache mask.
+**Nonterminal links.** Under stock Safe-Linking, a known offset `D` makes both operands depend on the same unknown address `A`. The stored word can narrow the possible address pairs. If only one pair remains, both addresses are known. The patched representation uses a mask independent of the link's location.
 
-**Trade-off.** Copying an encoded link within one cache preserves its decoded value even across regions. The scheme provides no authentication. Multiple observations may still reveal address relationships. The measurements below do not quantify that residual disclosure. Alignment and double-free checks remain in place.
+### Two links sharing a mask
+
+Consider two patched links that point to entries at addresses `A` and `B`. Here the addresses refer to the targets of the links. If both links use the same mask `M`, it cancels when the stored words are XORed.
+
+```text
+masked_A = M XOR A
+masked_B = M XOR B
+masked_A XOR masked_B = A XOR B
+```
+
+Even if `B = A + offset` and the offset is known, **the XOR and offset alone do not guarantee a unique value of `A`**. Different address pairs can have the same XOR and the same signed offset. A smaller set of possible pairs still constitutes partial disclosure. Additional observations or address constraints may narrow that set further, potentially to a single pair. The measurements below do not quantify this residual disclosure.
+
+### Integrity trade-off
+
+Copying an encoded link within one cache preserves its decoded value even across 4 KiB regions. The scheme does not authenticate links. Alignment and double-free checks remain in place.
 
 ## Initialization and lifetime
 
