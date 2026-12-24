@@ -94,7 +94,7 @@ Measurements used the three unmodified glibc 2.44 drivers on one Core i5-13600K 
 
 On Linux x86-64, independent clean glibc 2.44 builds of both patch 1 and patches 1+2 passed 322 checks with 42 unsupported HugeTLB tests and zero failures ([malloc test summary](results/malloc-check.sum), identical at both stages). On Linux i686 (`-m32 -march=i686`), an independent clean build of patches 1+2 passed 319 checks with 42 unsupported and zero failures ([i686 malloc summary](results/i686-malloc-check.sum)). See [check totals](results/check-totals.txt) for top-level and external test counts.
 
-At both x86-64 stages, the independently built `libc.so` matched the timed library byte-for-byte in `.text`, `.rodata`, `.data.rel.ro`, `.relr.dyn`, `.data`, `.tdata`, and the stripped binary image (`objcopy -O binary -R .note.gnu.build-id`).
+At x86-64 stage 1, the built `libc.so` matches the timed library byte-for-byte in `.text`, `.rodata`, `.data.rel.ro`, `.relr.dyn`, `.data`, `.tdata`, and the stripped binary image (`objcopy -O binary -R .note.gnu.build-id`). At stage 2, `.rodata`, `.data.rel.ro`, `.relr.dyn`, `.data`, and `.tdata` remain byte-for-byte identical to the timed library, and `.text` keeps identical length and instructions, differing only in 17 `__malloc_assert` line-number immediates (`+1`) from naming `size_t csize` in `tcache_get_large`.
 
 In six x86-64 startup traces (static, static PIE and dynamic at both stages), all 152 dummy heads held the expected end markers during a non-allocating IFUNC resolver and on entry to `__ptmalloc_init`. A dynamic i686 trace with both patches confirmed the same ordering. The full dummy object was read-only by the preinit callback in all seven traces. These checks cover Linux. Static GNU Hurd remains untested.
 

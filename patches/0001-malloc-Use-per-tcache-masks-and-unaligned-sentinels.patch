@@ -1,6 +1,6 @@
-From 86e1e02533188fe923406ccec771bde52e25fe1c Mon Sep 17 00:00:00 2001
+From 07f9c411c62bf6565e15ce5193bc2d81325b50a9 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Fri, 25 Dec 2026 03:09:16 +0900
+Date: Fri, 25 Dec 2026 03:20:16 +0900
 Subject: [PATCH 1/2] malloc: Use per-tcache masks and unaligned sentinels
 
 Safe-Linking exposes the link's 4 KiB region when the successor is
@@ -87,7 +87,7 @@ index 72aa77af..35ea6d04 100644
  tst-malloc-usable-threaded-main-ENV = $(malloc-check-env)
  tst-malloc-usable-threaded-worker-ENV = $(malloc-check-env)
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 8fe8b183..3674ff84 100644
+index 8fe8b183..2a7b110f 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -312,21 +312,8 @@ verify (PTRDIFF_MAX <= SIZE_MAX / 2);
@@ -263,8 +263,8 @@ index 8fe8b183..3674ff84 100644
    return (void *) e;
  }
  
-+/* Keep the small-bin hit path short.  Check the exact marker only
-+   on the unaligned path and return NULL for an empty bin.  */
++/* Keep the small tcache bin hit path short.  Check the exact marker
++   only on the unaligned path and return NULL for an empty bin.  */
 +static __always_inline void *
 +tcache_get_small (size_t tc_idx)
 +{

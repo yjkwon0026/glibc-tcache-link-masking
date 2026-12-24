@@ -1,6 +1,6 @@
-From 048a5c24c4b3dfda004e6b6f919a03dc41ce7e9d Mon Sep 17 00:00:00 2001
+From 99bd414f0f4dded974d99e5a1d62e8dbb8f39efc Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Fri, 25 Dec 2026 03:09:16 +0900
+Date: Fri, 25 Dec 2026 03:20:16 +0900
 Subject: [PATCH 2/2] malloc: Specialize large tcache bin insertion and lookup
 
 The shared walk for large tcache bins tracks whether it stopped at an
@@ -16,14 +16,14 @@ and remove the first exact match to preserve LIFO order.
 
 Move large tcache bin lookup and its fallback out of __libc_malloc.
 ---
- malloc/malloc.c | 116 +++++++++++++++++++++++++++++++++---------------
- 1 file changed, 81 insertions(+), 35 deletions(-)
+ malloc/malloc.c | 117 +++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 82 insertions(+), 35 deletions(-)
 
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 3674ff84..39f7cbdb 100644
+index 2a7b110f..66c47ed0 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
-@@ -2943,65 +2943,116 @@ tcache_bin_head (size_t tc_idx)
+@@ -2943,65 +2943,117 @@ tcache_bin_head (size_t tc_idx)
    return __builtin_assume_aligned (&tcache->entries[tc_idx],
  				   __alignof__ (tcache_entry *));
  }
@@ -144,8 +144,9 @@ index 3674ff84..39f7cbdb 100644
  
 -  if (te == tcache_end (tcache, tc_idx)
 -      || nb != chunksize (mem2chunk (te)))
-+  if (__glibc_likely (chunksize (mem2chunk (te)) >= nb))
-+    return (__glibc_likely (chunksize (mem2chunk (te)) == nb)
++  size_t csize = chunksize (mem2chunk (te));
++  if (__glibc_likely (csize >= nb))
++    return (__glibc_likely (csize == nb)
 +	    ? tcache_get_n (tc_idx, head, false)
 +	    : NULL);
 +
@@ -169,7 +170,7 @@ index 3674ff84..39f7cbdb 100644
  
  static void tcache_init (mstate av);
  
-@@ -3231,14 +3282,9 @@ __libc_malloc (size_t bytes)
+@@ -3231,14 +3283,9 @@ __libc_malloc (size_t bytes)
  	  if (mem != NULL)
  	    return mem;
  	}
