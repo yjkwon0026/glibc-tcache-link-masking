@@ -1,18 +1,28 @@
-glibc 2.44 on Linux x86-64
+glibc 2.44 on Linux x86-64 and i686
 TIMEOUTFACTOR=4 make -j6 subdirs=malloc check
 
-Cumulative stage       PASS    UNSUPPORTED    FAIL
-Patch 1 only            322             42       0
-Patches 1 and 2         322             42       0
-All three patches       322             42       0
+ABI / stage             PASS    UNSUPPORTED    FAIL
+x86-64 Patch 1 only      322             42       0
+x86-64 Patches 1 and 2   322             42       0
+i686 Patches 1 and 2     319             42       0
 
-Each invocation includes seven top-level checks. The malloc subdirectory
-reported 315 passes and 42 unsupported tests at each stage. Its three
-summaries are identical and are recorded once in malloc-check.sum.
+Each x86-64 invocation includes seven top-level checks; the malloc
+subdirectory reported 315 passes and 42 unsupported HugeTLB tests at
+both stages. Its two summaries are identical and are recorded once in
+malloc-check.sum.
 
-Separate external checks at each stage
-  30 lifecycle and sorted-bin cases
-   8 early allocation and namespace cases
-  18 startup and fault injection cases
-   2 seccomp cases
-All 58 passed at each stage.
+The i686 invocation (-m32 -march=i686, run-built-tests=yes) includes
+five top-level checks; the malloc subdirectory reported 314 passes and
+42 unsupported HugeTLB tests, recorded in i686-malloc-check.sum.
+
+Separate external checks on x86-64 (both stages)
+  30 lifecycle and sorted-bin cases (tests/run.sh)
+  16 cross-bin sentinel replay cases: 1 sanity + 15 SIGABRT (tests/sentinel.c)
+   8 early allocation and namespace cases (tests/early.sh)
+  18 startup getrandom and fault-injection cases (tests/startup.py)
+   2 seccomp lazy-initialization cases (tests/seccomp.c)
+All 74 passed at each stage.
+
+On i686 Stage 2, all 16 cross-bin sentinel replay cases (1 sanity + 15
+SIGABRT) and 35 startup fault-injection, lifecycle, and sorted-bin
+checks also passed.

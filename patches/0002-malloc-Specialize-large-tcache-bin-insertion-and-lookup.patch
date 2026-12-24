@@ -1,78 +1,133 @@
-From f45c79bd3a6532eae572a8e54465cd1db8546fe8 Mon Sep 17 00:00:00 2001
+From d942fb7150df61f604683f7c054216488f1b01e3 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Thu, 24 Dec 2026 16:35:48 +0900
-Subject: [PATCH 2/3] malloc: Specialize large tcache bin insertion and lookup
+Date: Fri, 25 Dec 2026 00:52:53 +0900
+Subject: [PATCH 2/2] malloc: Specialize large tcache bin insertion and lookup
 
-The shared walk tracks whether it stopped at an unencoded head
-slot or an encoded link.  Handle the head separately so the
-compiler knows which kind of slot each splice updates.
+The shared large-bin walk tracks whether it stopped at an unencoded
+head slot or an encoded link.  Specialize head insertion and lookup so
+the compiler knows which slot each splice updates and can shrink-wrap
+callee-saved spills onto the walk-only path.
 
-Walk encoded links only if the first entry is smaller than the
-target.  Both walks use the head slot as the end marker.  Insert
-before equal sizes and remove the first exact match to retain
-LIFO order.
+Walk encoded links with tcache_walk_large only when the first entry is
+smaller than the target.  Share the per-bin unaligned marker and
+alignment check through tcache_classify_ptr, tail-calling
+malloc_printerr_tail on insertion errors.  Insert before equal sizes
+and remove the first exact match to preserve LIFO order.
 
 Move large tcache bin lookup and its fallback out of __libc_malloc.
 ---
- malloc/malloc.c | 86 ++++++++++++++++++++++++++++---------------------
- 1 file changed, 50 insertions(+), 36 deletions(-)
+ malloc/malloc.c | 116 +++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 81 insertions(+), 35 deletions(-)
 
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 1ef3ac6e..7843a1fd 100644
+index 9c70f5f5..bf2d9505 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
-@@ -2904,51 +2904,70 @@ tcache_bin_head (size_t tc_idx)
-   __asm__ ("" : "+r" (head));
-   return head;
+@@ -2935,65 +2935,116 @@ tcache_bin_head (size_t tc_idx)
+   return __builtin_assume_aligned (&tcache->entries[tc_idx],
+ 				   __alignof__ (tcache_entry *));
  }
  
--static __always_inline tcache_entry **
++enum tcache_ptr_state
++{
++  TCACHE_PTR_ENTRY,
++  TCACHE_PTR_END,
++  TCACHE_PTR_INVALID,
++};
++
++/* Classify a bin head or decoded link TE against HEAD's end marker.  */
++static __always_inline enum tcache_ptr_state
++tcache_classify_ptr (tcache_entry *te, tcache_entry **head)
++{
++  if (__glibc_unlikely (misaligned_mem (te)))
++    return (__glibc_unlikely (te != tcache_end_slot (head))
++	    ? TCACHE_PTR_INVALID
++	    : TCACHE_PTR_END);
++  return TCACHE_PTR_ENTRY;
++}
++
+ /* Return true if TE is HEAD's end marker; abort if TE is any other
+    unaligned pointer.  Otherwise TE is an aligned entry pointer.  */
+ static __always_inline bool
+ tcache_at_end (tcache_entry *te, tcache_entry **head)
+ {
+-  if (__glibc_unlikely (misaligned_mem (te)))
+-    {
+-      if (__glibc_unlikely (te != tcache_end_slot (head)))
+-	malloc_printerr ("malloc(): unaligned tcache chunk detected");
+-      return true;
+-    }
+-  return false;
++  enum tcache_ptr_state state = tcache_classify_ptr (te, head);
++  if (__glibc_unlikely (state == TCACHE_PTR_INVALID))
++    malloc_printerr ("malloc(): unaligned tcache chunk detected");
++  return state == TCACHE_PTR_END;
+ }
+ 
++/* TE is an aligned large-bin entry smaller than NB.  Start with its
++   successor and stop at the first unaligned value or entry of size
++   at least NB.  Return the address of the encoded next field and
++   store its decoded value in *OUT.  The caller must check any
++   unaligned result against the original bin's marker before using
++   the result or updating the link.  */
+ static __always_inline tcache_entry **
 -tcache_location_large (size_t nb, size_t tc_idx,
 -		       bool *mangled, tcache_entry **demangled_ptr)
-+static __always_inline void
-+tcache_put_large (mchunkptr chunk, size_t tc_idx)
++tcache_walk_large (tcache_entry *te, size_t nb, tcache_entry **out)
  {
--  tcache_entry **tep = tcache_bin_head (tc_idx);
--  tcache_entry *end = (tcache_entry *) tep;
+-  tcache_entry **head = tcache_bin_head (tc_idx);
+-  tcache_entry **tep = head;
 -  tcache_entry *te = *tep;
--  while (te != end
+-  while (!tcache_at_end (te, head)
 -         && __glibc_unlikely (chunksize (mem2chunk (te)) < nb))
-+  tcache_entry **head = tcache_bin_head (tc_idx);
-+  tcache_entry *te = *head;
-+  size_t nb = chunksize (chunk);
-+
-+  if (te == (tcache_entry *) head
-+      || __glibc_likely (chunksize (mem2chunk (te)) >= nb))
++  tcache_entry **tep;
++  do
      {
 -      tep = & (te->next);
--      te = tcache_decode_link (te->next, tcache->link_mask);
++      tep = &(te->next);
+       te = tcache_decode_link (te->next, tcache->link_mask);
 -      *mangled = true;
-+      tcache_put_n (chunk, tc_idx, head, false);
-+      return;
      }
++  while (__glibc_likely (!misaligned_mem (te))
++	 && __glibc_unlikely (chunksize (mem2chunk (te)) < nb));
  
 -  *demangled_ptr = te;
--  return tep;
--}
--
--static __always_inline void
--tcache_put_large (mchunkptr chunk, size_t tc_idx)
--{
++  *out = te;
+   return tep;
+ }
+ 
+ static __always_inline void
+ tcache_put_large (mchunkptr chunk, size_t tc_idx)
+ {
 -  tcache_entry **entry;
 -  bool mangled = false;
 -  tcache_entry *te;
 -  entry = tcache_location_large (chunksize (chunk), tc_idx, &mangled, &te);
-+  tcache_entry **tep;
-+  do
++  tcache_entry **head = tcache_bin_head (tc_idx);
++  tcache_entry *te = *head;
++  size_t nb = chunksize (chunk);
++
++  enum tcache_ptr_state state = tcache_classify_ptr (te, head);
++  if (state != TCACHE_PTR_ENTRY)
 +    {
-+      tep = &(te->next);
-+      te = tcache_decode_link (te->next, tcache->link_mask);
++      if (state == TCACHE_PTR_INVALID)
++	goto unaligned;
 +    }
-+  while (te != (tcache_entry *) head
-+	 && __glibc_unlikely (chunksize (mem2chunk (te)) < nb));
++  else if (__glibc_unlikely (chunksize (mem2chunk (te)) < nb))
++    {
++      tcache_entry **tep = tcache_walk_large (te, nb, &te);
++      if (tcache_classify_ptr (te, head) == TCACHE_PTR_INVALID)
++	goto unaligned;
++      tcache_put_n (chunk, tc_idx, tep, true);
++      return;
++    }
++
++  tcache_put_n (chunk, tc_idx, head, false);
++  return;
  
 -  return tcache_put_n (chunk, tc_idx, entry, mangled);
-+  tcache_put_n (chunk, tc_idx, tep, true);
++unaligned:
++  return malloc_printerr_tail ("free(): unaligned tcache chunk detected");
  }
  
  static __always_inline void *
@@ -84,26 +139,18 @@ index 1ef3ac6e..7843a1fd 100644
 -  entry = tcache_location_large (nb, tc_idx, &mangled, &te);
 +  tcache_entry **head = tcache_bin_head (tc_idx);
 +  tcache_entry *te = *head;
-+  if (te == (tcache_entry *) head)
++  if (tcache_at_end (te, head))
 +    return NULL;
  
--  if (te == (tcache_entry *) &tcache->entries[tc_idx]
+-  if (te == tcache_end (tcache, tc_idx)
 -      || nb != chunksize (mem2chunk (te)))
 +  if (__glibc_likely (chunksize (mem2chunk (te)) >= nb))
-+    return (chunksize (mem2chunk (te)) == nb
++    return (__glibc_likely (chunksize (mem2chunk (te)) == nb)
 +	    ? tcache_get_n (tc_idx, head, false)
 +	    : NULL);
 +
-+  tcache_entry **tep;
-+  do
-+    {
-+      tep = &(te->next);
-+      te = tcache_decode_link (te->next, tcache->link_mask);
-+    }
-+  while (te != (tcache_entry *) head
-+	 && __glibc_unlikely (chunksize (mem2chunk (te)) < nb));
-+
-+  if (te == (tcache_entry *) head || nb != chunksize (mem2chunk (te)))
++  tcache_entry **tep = tcache_walk_large (te, nb, &te);
++  if (tcache_at_end (te, head) || nb != chunksize (mem2chunk (te)))
      return NULL;
  
 -  return tcache_get_n (tc_idx, entry, mangled);
@@ -122,9 +169,9 @@ index 1ef3ac6e..7843a1fd 100644
  
  static void tcache_init (mstate av);
  
-@@ -3174,14 +3193,9 @@ __libc_malloc (size_t bytes)
- 	  if (*head != (tcache_entry *) head)
- 	    return tcache_get_n (tc_idx, head, false);
+@@ -3223,14 +3274,9 @@ __libc_malloc (size_t bytes)
+ 	  if (mem != NULL)
+ 	    return mem;
  	}
        else
 -        {

@@ -1,54 +1,41 @@
-From 4598362365ca136bc796fc6ff7a914ef3c3811db Mon Sep 17 00:00:00 2001
+From aaeedfe21b1db9d015270ea1a8d66a0b0df1b180 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Thu, 24 Dec 2026 16:35:48 +0900
-Subject: [PATCH 1/3] malloc: Use per-tcache masks and self-referential
- sentinels
+Date: Fri, 25 Dec 2026 00:52:53 +0900
+Subject: [PATCH 1/2] malloc: Use per-tcache masks and unaligned sentinels
 
 Safe-Linking exposes the link's 4 KiB region when the successor is
-NULL.  For other links, a known offset to the successor ties both
-operands of the encoding to the same address.
+NULL, and for nonterminal links a known offset ties both operands of
+the encoding to the same address.
 
-XOR each successor with a per-cache mask independent of the link's
-location.  Encoding NULL would expose the mask, so use the address
-of the bin's head slot as the end marker.  An empty head points to
-itself.  Copying a link within a cache now preserves its decoded
-value across 4 KiB regions.  Alignment and double-free checks remain.
+Mask each successor with a per-cache random word independent of the
+link's location.  Because encoding NULL would expose the mask, use
+the unaligned address one byte into each bin's head slot as the end
+marker for all 76 bins.  Any replayed terminal link from another bin
+fails the entry alignment check or exact per-bin marker comparison
+before chunk metadata is dereferenced.
 
-Give the inactive and disabled dummy caches separate writable heads.
-Initialize them at startup to avoid a relocation per head.
+Give the inactive and disabled dummy caches separate writable heads
+initialized at startup instead of per-head relocations.
 
-Generate the mask with random_bits only after allocating a cache.
-Preserve errno and require a nonzero word with at least one quarter
-of its bits set and one quarter clear.  Retry until a candidate
-passes so a run of unsuitable samples does not disable caching.
-There is no retry limit.  Persistent rejection can stall cache
-initialization, including while an arena lock is held.
+Generate the mask with random_bits after cache allocation succeeds,
+preserving errno and requiring between one quarter and three quarters
+of bits set.  Bound retries to eight attempts because tcache_init can
+run under an arena lock; if all eight fail, XOR with ~(uintptr_t) 0 / 3
+so the result is always nonzero and within the bit-count bounds while
+keeping caching enabled.  (A stuck clock still yields a predictable
+mask.)  Keep a TLS copy for head insertion and clear both copies on
+shutdown.
 
-This needs no additional getrandom calls or shared counter.
-The bit count filters extreme values.  It does not guarantee
-unpredictability or uniqueness.  Clock samples can repeat, and
-some targets need a system call to read the clock.  Fork still
-copies the calling thread's cache and mask.
-
-A TLS copy avoids a dependent load on head insertion.  In
-tcache_bin_head, a register constraint encourages the compiler
-to reuse the head address for comparison and update.  This affects
-small tcache bin lookups in malloc and calloc and the shared walk
-for large tcache bins.
-
-Shutdown switches to the disabled dummy before draining the saved
-cache.  Use the saved cache's mask, then clear both copies.
-
-Add internal tests for reuse and shutdown, disabled caching, and
-sorted large tcache bins.
+Add internal tests for disabled caching, sorted large bins, and
+reuse/shutdown sentinel handling.
 ---
- malloc/Makefile                     |  13 ++-
+ malloc/Makefile                     |  13 +-
  malloc/arena.c                      |   2 +
- malloc/malloc.c                     | 171 +++++++++++++++++++---------
- malloc/tst-malloc-tcache-disabled.c |  42 +++++++
- malloc/tst-malloc-tcache-large.c    |  77 +++++++++++++
- malloc/tst-malloc-tcache-sentinel.c |  72 ++++++++++++
- 6 files changed, 323 insertions(+), 54 deletions(-)
+ malloc/malloc.c                     | 221 +++++++++++++++++++++-------
+ malloc/tst-malloc-tcache-disabled.c |  42 ++++++
+ malloc/tst-malloc-tcache-large.c    |  77 ++++++++++
+ malloc/tst-malloc-tcache-sentinel.c |  72 +++++++++
+ 6 files changed, 372 insertions(+), 55 deletions(-)
  create mode 100644 malloc/tst-malloc-tcache-disabled.c
  create mode 100644 malloc/tst-malloc-tcache-large.c
  create mode 100644 malloc/tst-malloc-tcache-sentinel.c
@@ -120,7 +107,7 @@ index 1ed419a3..3dc7b0e0 100644
  
  #if defined SHARED && IS_IN (libc)
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 8fe8b183..1ef3ac6e 100644
+index 8fe8b183..9c70f5f5 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -312,21 +312,8 @@ verify (PTRDIFF_MAX <= SIZE_MAX / 2);
@@ -145,7 +132,7 @@ index 8fe8b183..1ef3ac6e 100644
    The REALLOC_ZERO_BYTES_FREES macro controls the behavior of realloc (p, 0)
    when p is nonnull.  If the macro is nonzero, the realloc call returns NULL;
    otherwise, the call returns what malloc (0) would.  In either case,
-@@ -2720,25 +2707,45 @@ typedef struct tcache_entry
+@@ -2720,25 +2707,64 @@ typedef struct tcache_entry
  typedef struct tcache_perthread_struct
  {
    uint16_t num_slots[TCACHE_MAX_BINS];
@@ -155,6 +142,25 @@ index 8fe8b183..1ef3ac6e 100644
  } tcache_perthread_struct;
  
 -static const union
++/* The end marker for each bin is the address one byte into its head
++   slot.  An empty head holds the marker directly.  The last entry in
++   a nonempty bin stores it encoded in next.
++   After decoding a link or reading a head, check alignment before
++   accessing the entry or its chunk header.  An unaligned value must
++   match this bin's marker exactly.  Reject any other unaligned value
++   and never dereference the marker.  */
++static __always_inline tcache_entry *
++tcache_end_slot (tcache_entry **head)
++{
++  return (tcache_entry *) ((uintptr_t) head + 1);
++}
++
++static __always_inline tcache_entry *
++tcache_end (tcache_perthread_struct *cache, size_t tc_idx)
++{
++  return tcache_end_slot (&cache->entries[tc_idx]);
++}
++
 +/* Initialize these once per libc instance before using the allocator.
 +   The zero slot counts prevent insertion into either dummy.  */
 +static struct
@@ -173,10 +179,7 @@ index 8fe8b183..1ef3ac6e 100644
 +tcache_dummy_heads (tcache_perthread_struct *cache)
 +{
 +  for (size_t i = 0; i < TCACHE_MAX_BINS; ++i)
-+    {
-+      tcache_entry **head = &cache->entries[i];
-+      *head = (tcache_entry *) head;
-+    }
++    cache->entries[i] = tcache_end (cache, i);
 +}
 +
 +static void
@@ -190,18 +193,21 @@ index 8fe8b183..1ef3ac6e 100644
 -   above dummy entries.  The dummy entries are all zero so act like an
 -   empty/unusable tcache.  */
 +   above dummy entries.  The dummy num_slots are all zero and entries
-+   self-reference, acting like an empty/unusable tcache.  */
++   hold the corresponding end markers.  */
  static __thread tcache_perthread_struct *tcache =
 -  (tcache_perthread_struct *) &__tcache_dummy.inactive;
 +  &__tcache_dummy.inactive;
 +
-+/* TLS copy of link_mask for head insertion.  */
++/* The cache owns link_mask.  Keep a TLS copy to avoid a dependent
++   load on head insertion.  Both copies must agree while the cache is
++   active.  Initialize them together and clear both after draining the
++   saved cache at thread shutdown.  */
 +static __thread uintptr_t tcache_put_mask;
  
  /* This is the default, and means "check to see if a real tcache
     should be allocated."  */
  static __always_inline bool
-@@ -2765,9 +2772,9 @@ tcache_enabled (void)
+@@ -2765,9 +2791,9 @@ tcache_enabled (void)
  /* Sets the tcache to DISABLED state.  */
  static __always_inline void
  tcache_set_disabled (void)
@@ -212,7 +218,7 @@ index 8fe8b183..1ef3ac6e 100644
  
  /* Process-wide key to try and catch a double-free in the same thread.  */
  static uintptr_t tcache_key;
-@@ -2816,8 +2823,23 @@ large_csize2tidx(size_t nb)
+@@ -2816,8 +2842,23 @@ large_csize2tidx(size_t nb)
    size_t idx = stdc_bit_width (nb) - stdc_bit_width (MAX_TCACHE_SMALL_SIZE);
    return idx + TCACHE_SMALL_BINS;
  }
@@ -236,7 +242,7 @@ index 8fe8b183..1ef3ac6e 100644
     for more chunks.  */
  static __always_inline void
  tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
-@@ -2829,15 +2851,16 @@ tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
+@@ -2829,15 +2870,16 @@ tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
    e->key = tcache_key;
  
    if (!mangled)
@@ -256,7 +262,7 @@ index 8fe8b183..1ef3ac6e 100644
    --(tcache->num_slots[tc_idx]);
  }
  
-@@ -2850,17 +2873,17 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
+@@ -2850,47 +2892,77 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
    tcache_entry *e;
    if (!mangled)
      e = *ep;
@@ -277,7 +283,24 @@ index 8fe8b183..1ef3ac6e 100644
    ++(tcache->num_slots[tc_idx]);
    e->key = 0;
    return (void *) e;
-@@ -2871,26 +2894,30 @@ tcache_put (mchunkptr chunk, size_t tc_idx)
+ }
+ 
++/* Keep the small-bin hit path short.  Check the exact marker only
++   on the unaligned path and return NULL for an empty bin.  */
++static __always_inline void *
++tcache_get_small (size_t tc_idx)
++{
++  tcache_entry **head = &tcache->entries[tc_idx];
++  if (!misaligned_mem (*head))
++    return tcache_get_n (tc_idx, head, false);
++
++  if (*head != tcache_end (tcache, tc_idx))
++    malloc_printerr ("malloc(): unaligned tcache chunk detected");
++  return NULL;
++}
++
+ static __always_inline void
+ tcache_put (mchunkptr chunk, size_t tc_idx)
  {
    tcache_put_n (chunk, tc_idx, &tcache->entries[tc_idx], false);
  }
@@ -285,15 +308,27 @@ index 8fe8b183..1ef3ac6e 100644
 -/* Like the above, but removes from the head of the list.  */
 -static __always_inline void *
 -tcache_get (size_t tc_idx)
-+/* The address of the head slot is also the end marker.  Keep it in
-+   a register for both the sentinel comparison and the head update.  */
++/* Keep the head address in one aligned pointer across the large-bin path.  */
 +static __always_inline tcache_entry **
 +tcache_bin_head (size_t tc_idx)
++{
++  return __builtin_assume_aligned (&tcache->entries[tc_idx],
++				   __alignof__ (tcache_entry *));
++}
++
++/* Return true if TE is HEAD's end marker; abort if TE is any other
++   unaligned pointer.  Otherwise TE is an aligned entry pointer.  */
++static __always_inline bool
++tcache_at_end (tcache_entry *te, tcache_entry **head)
  {
 -  return tcache_get_n (tc_idx, &tcache->entries[tc_idx], false);
-+  tcache_entry **head = &tcache->entries[tc_idx];
-+  __asm__ ("" : "+r" (head));
-+  return head;
++  if (__glibc_unlikely (misaligned_mem (te)))
++    {
++      if (__glibc_unlikely (te != tcache_end_slot (head)))
++	malloc_printerr ("malloc(): unaligned tcache chunk detected");
++      return true;
++    }
++  return false;
  }
  
  static __always_inline tcache_entry **
@@ -301,11 +336,11 @@ index 8fe8b183..1ef3ac6e 100644
  		       bool *mangled, tcache_entry **demangled_ptr)
  {
 -  tcache_entry **tep = &(tcache->entries[tc_idx]);
-+  tcache_entry **tep = tcache_bin_head (tc_idx);
-+  tcache_entry *end = (tcache_entry *) tep;
++  tcache_entry **head = tcache_bin_head (tc_idx);
++  tcache_entry **tep = head;
    tcache_entry *te = *tep;
 -  while (te != NULL
-+  while (te != end
++  while (!tcache_at_end (te, head)
           && __glibc_unlikely (chunksize (mem2chunk (te)) < nb))
      {
        tep = & (te->next);
@@ -315,30 +350,32 @@ index 8fe8b183..1ef3ac6e 100644
      }
  
    *demangled_ptr = te;
-@@ -2915,9 +2942,10 @@ tcache_get_large (size_t tc_idx, size_t nb)
+@@ -2915,9 +2987,10 @@ tcache_get_large (size_t tc_idx, size_t nb)
    bool mangled = false;
    tcache_entry *te;
    entry = tcache_location_large (nb, tc_idx, &mangled, &te);
  
 -  if (te == NULL || nb != chunksize (mem2chunk (te)))
-+  if (te == (tcache_entry *) &tcache->entries[tc_idx]
++  if (te == tcache_end (tcache, tc_idx)
 +      || nb != chunksize (mem2chunk (te)))
      return NULL;
  
    return tcache_get_n (tc_idx, entry, mangled);
  }
-@@ -2934,23 +2962,24 @@ tcache_get_align (size_t nb, size_t alignment)
+@@ -2933,24 +3006,25 @@ tcache_get_align (size_t nb, size_t alignment)
+       if (__glibc_unlikely (tc_idx >= TCACHE_SMALL_BINS))
          tc_idx = large_csize2tidx (nb);
  
        /* The tcache itself isn't encoded, but the chain is.  */
-       tcache_entry **tep = & tcache->entries[tc_idx];
-+      tcache_entry *end = (tcache_entry *) tep;
+-      tcache_entry **tep = & tcache->entries[tc_idx];
++      tcache_entry **head = & tcache->entries[tc_idx];
++      tcache_entry **tep = head;
        tcache_entry *te = *tep;
        bool mangled = false;
        size_t csize = 0;
  
 -      while (te != NULL
-+      while (te != end
++      while (!tcache_at_end (te, head)
  	     && ((csize = chunksize (mem2chunk (te))) < nb
  		 || (csize == nb
  	             && !PTR_IS_ALIGNED (te, alignment))))
@@ -350,17 +387,17 @@ index 8fe8b183..1ef3ac6e 100644
          }
  
 -      if (te != NULL
-+      if (te != end
++      if (te != tcache_end_slot (head)
  	  && csize == nb
  	  && PTR_IS_ALIGNED (te, alignment))
  	return tcache_get_n (tc_idx, tep, mangled);
      }
-@@ -2965,12 +2994,13 @@ tcache_double_free_verify (tcache_entry *e)
+@@ -2965,12 +3039,13 @@ tcache_double_free_verify (tcache_entry *e)
    tcache_entry *tmp;
    for (size_t tc_idx = 0; tc_idx < TCACHE_MAX_BINS; ++tc_idx)
      {
        size_t cnt = 0;
-+      tcache_entry *end = (tcache_entry *) &tcache->entries[tc_idx];
++      tcache_entry *end = tcache_end (tcache, tc_idx);
        LIBC_PROBE (memory_tcache_double_free, 2, e, tc_idx);
        for (tmp = tcache->entries[tc_idx];
 -	   tmp;
@@ -371,13 +408,13 @@ index 8fe8b183..1ef3ac6e 100644
  	  if (cnt >= mp_.tcache_count)
  	    malloc_printerr ("free(): too many chunks detected in tcache");
  	  if (__glibc_unlikely (misaligned_mem (tmp)))
-@@ -3002,27 +3032,54 @@ tcache_thread_shutdown (void)
+@@ -3002,27 +3077,58 @@ tcache_thread_shutdown (void)
    /* Free all of the entries and the tcache itself back to the arena
       heap for coalescing.  */
    for (i = 0; i < TCACHE_MAX_BINS; ++i)
      {
 -      while (tcache_tmp->entries[i])
-+      tcache_entry *end = (tcache_entry *) &tcache_tmp->entries[i];
++      tcache_entry *end = tcache_end (tcache_tmp, i);
 +      while (tcache_tmp->entries[i] != end)
  	{
  	  tcache_entry *e = tcache_tmp->entries[i];
@@ -403,24 +440,28 @@ index 8fe8b183..1ef3ac6e 100644
  
 -/* Initialize tcache.  In the rare case there isn't any memory available,
 -   later calls will retry initialization.  */
-+/* Retry until the mask is nonzero with at least a quarter of the bits
-+   set and a quarter clear.  */
++/* Generate a nonzero mask with at least a quarter of its bits set and
++   a quarter clear.  Bound retries because tcache_init can run under an
++   arena lock; if every sample fails the bit-count check, flipping half
++   the bits maps any rejected word into the accepted range.  */
 +static uintptr_t
 +tcache_link_mask (void)
 +{
 +  int err = errno;
 +  const unsigned int minimum = __WORDSIZE / 4;
-+  uintptr_t mask;
-+  unsigned int ones;
-+  do
++  uintptr_t mask = 0;
++  for (int attempt = 0; attempt < 8; ++attempt)
 +    {
 +      mask = random_bits ();
 +#if __WORDSIZE == 64
 +      mask = (mask << 32) | random_bits ();
 +#endif
-+      ones = stdc_count_ones (mask);
++      unsigned int ones = stdc_count_ones (mask);
++      if (ones >= minimum && ones <= __WORDSIZE - minimum)
++	goto out;
 +    }
-+  while (mask == 0 || ones < minimum || ones > __WORDSIZE - minimum);
++  mask ^= ~(uintptr_t) 0 / 3;
++out:
 +  __set_errno (err);
 +  return mask;
 +}
@@ -430,7 +471,7 @@ index 8fe8b183..1ef3ac6e 100644
  tcache_init (mstate av)
  {
    /* Set this unconditionally to avoid infinite loops.  */
-@@ -3043,11 +3100,16 @@ tcache_init (mstate av)
+@@ -3043,11 +3149,16 @@ tcache_init (mstate av)
        tcache_set_disabled ();
      }
    else
@@ -443,37 +484,36 @@ index 8fe8b183..1ef3ac6e 100644
 -	tcache->num_slots[i] = mp_.tcache_count;
 +	{
 +	  tcache->num_slots[i] = mp_.tcache_count;
-+	  tcache->entries[i] = (tcache_entry *) &tcache->entries[i];
++	  tcache->entries[i] = tcache_end (tcache, i);
 +	}
      }
  }
  
  #else  /* !USE_TCACHE */
-@@ -3107,10 +3169,11 @@ __libc_malloc (size_t bytes)
+@@ -3107,10 +3218,11 @@ __libc_malloc (size_t bytes)
        size_t tc_idx = csize2tidx (nb);
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
          {
 -	  if (tcache->entries[tc_idx] != NULL)
 -	    return tcache_get (tc_idx);
-+	  tcache_entry **head = tcache_bin_head (tc_idx);
-+	  if (*head != (tcache_entry *) head)
-+	    return tcache_get_n (tc_idx, head, false);
++	  void *mem = tcache_get_small (tc_idx);
++	  if (mem != NULL)
++	    return mem;
  	}
        else
          {
  	  tc_idx = large_csize2tidx (nb);
-@@ -3529,10 +3592,12 @@ __libc_calloc (size_t n, size_t elem_size)
+@@ -3529,10 +3641,11 @@ __libc_calloc (size_t n, size_t elem_size)
        size_t tc_idx = csize2tidx (nb);
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
  	{
 -	  if (tcache->entries[tc_idx] != NULL)
 -	    return clear_memory (tcache_get (tc_idx), tidx2usize (tc_idx));
-+	  tcache_entry **head = tcache_bin_head (tc_idx);
-+	  if (*head != (tcache_entry *) head)
-+	    return clear_memory (tcache_get_n (tc_idx, head, false),
-+				 tidx2usize (tc_idx));
++	  void *mem = tcache_get_small (tc_idx);
++	  if (mem != NULL)
++	    return clear_memory (mem, tidx2usize (tc_idx));
  	}
        else
  	{
