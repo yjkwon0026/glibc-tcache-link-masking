@@ -1,7 +1,7 @@
-From 31f50663ab44249909027c4000b4f8fe862f9c4c Mon Sep 17 00:00:00 2001
+From f45c79bd3a6532eae572a8e54465cd1db8546fe8 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Thu, 24 Dec 2026 16:24:08 +0900
-Subject: [PATCH 2/2] malloc: Specialize large tcache bin insertion and lookup
+Date: Thu, 24 Dec 2026 16:35:48 +0900
+Subject: [PATCH 2/3] malloc: Specialize large tcache bin insertion and lookup
 
 The shared walk tracks whether it stopped at an unencoded head
 slot or an encoded link.  Handle the head separately so the
@@ -18,10 +18,10 @@ Move large tcache bin lookup and its fallback out of __libc_malloc.
  1 file changed, 50 insertions(+), 36 deletions(-)
 
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index e5dc39ad..a7ab9b28 100644
+index 1ef3ac6e..7843a1fd 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
-@@ -2923,51 +2923,70 @@ tcache_bin_head (size_t tc_idx)
+@@ -2904,51 +2904,70 @@ tcache_bin_head (size_t tc_idx)
    __asm__ ("" : "+r" (head));
    return head;
  }
@@ -122,9 +122,9 @@ index e5dc39ad..a7ab9b28 100644
  
  static void tcache_init (mstate av);
  
-@@ -3193,14 +3212,9 @@ __libc_malloc (size_t bytes)
- 	  if (mem != NULL)
- 	    return mem;
+@@ -3174,14 +3193,9 @@ __libc_malloc (size_t bytes)
+ 	  if (*head != (tcache_entry *) head)
+ 	    return tcache_get_n (tc_idx, head, false);
  	}
        else
 -        {

@@ -1,12 +1,13 @@
 glibc 2.44 on Linux x86-64
 TIMEOUTFACTOR=4 make -j6 subdirs=malloc check
 
-Stage                  PASS    UNSUPPORTED    FAIL
+Cumulative stage       PASS    UNSUPPORTED    FAIL
 Patch 1 only            322             42       0
-Both patches            322             42       0
+Patches 1 and 2         322             42       0
+All three patches       322             42       0
 
 Each invocation includes seven top-level checks. The malloc subdirectory
-reported 315 passes and 42 unsupported tests at both stages. Its two
+reported 315 passes and 42 unsupported tests at each stage. Its three
 summaries are identical and are recorded once in malloc-check.sum.
 
 Separate external checks at each stage
