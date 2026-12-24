@@ -1,12 +1,12 @@
-From 408d9e55ad943f971d43d9696734ee41f39e1b7e Mon Sep 17 00:00:00 2001
+From 048a5c24c4b3dfda004e6b6f919a03dc41ce7e9d Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Fri, 25 Dec 2026 02:12:50 +0900
+Date: Fri, 25 Dec 2026 03:09:16 +0900
 Subject: [PATCH 2/2] malloc: Specialize large tcache bin insertion and lookup
 
-The shared large-bin walk tracks whether it stopped at an unencoded
-head slot or an encoded link.  Specialize head insertion and lookup so
-the compiler knows which slot each splice updates and can shrink-wrap
-callee-saved spills onto the walk-only path.
+The shared walk for large tcache bins tracks whether it stopped at an
+unencoded head slot or an encoded link.  Specialize head insertion and
+lookup so the compiler knows which slot each splice updates and can
+shrink-wrap callee-saved spills onto the walk-only path.
 
 Walk encoded links with tcache_walk_large only when the first entry is
 smaller than the target.  Share the per-bin unaligned marker and
@@ -20,7 +20,7 @@ Move large tcache bin lookup and its fallback out of __libc_malloc.
  1 file changed, 81 insertions(+), 35 deletions(-)
 
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 22e5c680..9cba266d 100644
+index 3674ff84..39f7cbdb 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -2943,65 +2943,116 @@ tcache_bin_head (size_t tc_idx)
@@ -64,7 +64,7 @@ index 22e5c680..9cba266d 100644
 +  return state == TCACHE_PTR_END;
  }
  
-+/* TE is an aligned large-bin entry smaller than NB.  Start with its
++/* TE is an aligned large tcache bin entry smaller than NB.  Start with its
 +   successor and stop at the first unaligned value or entry of size
 +   at least NB.  Return the address of the encoded next field and
 +   store its decoded value in *OUT.  The caller must check any
