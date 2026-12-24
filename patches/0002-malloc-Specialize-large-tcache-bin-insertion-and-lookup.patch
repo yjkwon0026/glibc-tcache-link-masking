@@ -1,6 +1,6 @@
-From d942fb7150df61f604683f7c054216488f1b01e3 Mon Sep 17 00:00:00 2001
+From 408d9e55ad943f971d43d9696734ee41f39e1b7e Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Fri, 25 Dec 2026 00:52:53 +0900
+Date: Fri, 25 Dec 2026 02:12:50 +0900
 Subject: [PATCH 2/2] malloc: Specialize large tcache bin insertion and lookup
 
 The shared large-bin walk tracks whether it stopped at an unencoded
@@ -20,10 +20,10 @@ Move large tcache bin lookup and its fallback out of __libc_malloc.
  1 file changed, 81 insertions(+), 35 deletions(-)
 
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 9c70f5f5..bf2d9505 100644
+index 22e5c680..9cba266d 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
-@@ -2935,65 +2935,116 @@ tcache_bin_head (size_t tc_idx)
+@@ -2943,65 +2943,116 @@ tcache_bin_head (size_t tc_idx)
    return __builtin_assume_aligned (&tcache->entries[tc_idx],
  				   __alignof__ (tcache_entry *));
  }
@@ -169,7 +169,7 @@ index 9c70f5f5..bf2d9505 100644
  
  static void tcache_init (mstate av);
  
-@@ -3223,14 +3274,9 @@ __libc_malloc (size_t bytes)
+@@ -3231,14 +3282,9 @@ __libc_malloc (size_t bytes)
  	  if (mem != NULL)
  	    return mem;
  	}
