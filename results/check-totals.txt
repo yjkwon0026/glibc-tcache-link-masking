@@ -1,6 +1,17 @@
-common (make subdirs=malloc check)
-323 PASS
-42 UNSUPPORTED
-split (make subdirs=malloc check)
-323 PASS
-42 UNSUPPORTED
+glibc 2.44 on Linux x86-64
+TIMEOUTFACTOR=4 make -j6 subdirs=malloc check
+
+Stage                  PASS    UNSUPPORTED    FAIL
+Patch 1 only            322             42       0
+Both patches            322             42       0
+
+Each invocation includes seven top-level checks. The malloc subdirectory
+reported 315 passes and 42 unsupported tests at both stages. Its two
+summaries are identical and are recorded once in malloc-check.sum.
+
+Separate external checks at each stage
+  30 lifecycle and sorted-bin cases
+   8 early allocation and namespace cases
+  18 startup and fault injection cases
+   2 seccomp cases
+All 58 passed at each stage.

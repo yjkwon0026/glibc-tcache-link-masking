@@ -167,7 +167,6 @@ PASS: malloc/tst-malloc-stats-cancellation-malloc-hugetlb1
 UNSUPPORTED: malloc/tst-malloc-stats-cancellation-malloc-hugetlb2
 PASS: malloc/tst-malloc-stats-cancellation-malloc-largetcache
 PASS: malloc/tst-malloc-tcache-disabled
-PASS: malloc/tst-malloc-tcache-key
 PASS: malloc/tst-malloc-tcache-large
 PASS: malloc/tst-malloc-tcache-leak
 PASS: malloc/tst-malloc-tcache-leak-malloc-largetcache

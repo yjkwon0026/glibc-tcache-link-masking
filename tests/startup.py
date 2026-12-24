@@ -1,49 +1,51 @@
-"""Check glibc 2.44 key reads and cache activation on Linux x86-64."""
+"""Verify startup getrandom requests and cache activation on Linux x86-64."""
+from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
 
 
 def check(command, count=None, fault=None):
     env = {} if count is None else {"GLIBC_TUNABLES": f"glibc.malloc.tcache_count={count}"}
     trace = ["strace", "-e", "trace=getrandom", "-e", "raw=getrandom"]
-    sizes = [16, 8] if count == 0 else [16, 8, 8, 8]
     if fault:
-        call, action, expected = fault
-        trace += ["-e", f"inject=getrandom:{action}:when={call}"]
-        sizes = sizes[:call]
-    state = "disabled" if count == 0 or fault else "cached"
+        trace += ["-e", f"inject=getrandom:{fault}"]
+    state = "disabled" if count == 0 else "cached"
     result = subprocess.run([*trace, *command, state], env=env, check=True,
-                            text=True, capture_output=True)
+                            text=True, capture_output=True, timeout=30)
     calls = re.findall(r"^getrandom\([^,]+, (\w+), (\w+)\)\s+= (.+)$",
                        result.stderr, re.MULTILINE)
-    assert len(calls) == len(sizes) == result.stderr.count("getrandom("), calls
-    for i, ((size, flags, rc), want) in enumerate(zip(calls, sizes), 1):
-        assert int(size, 0) == want and int(flags, 0) == 1
-        if fault and i == call:
-            assert rc.startswith(expected) and "(INJECTED)" in rc
+    assert len(calls) == result.stderr.count("getrandom(") == 2, result.stderr
+    for i, ((size, flags, rc), want) in enumerate(zip(calls, (16, 8)), 1):
+        assert int(size, 0) == want and int(flags, 0) == 1, calls
+        if fault and fault.endswith((f"when={i}", "when=1+")):
+            assert "(INJECTED)" in rc, rc
+            if fault.startswith("error="):
+                assert rc.startswith("-1 " + fault.split(":")[0][6:]), rc
+            else:
+                assert int(rc.split()[0], 0) == int(fault.split(":")[0][7:]), rc
         else:
-            assert int(rc, 0) == want
-    print("PASS", count, fault, sizes, state)
+            assert int(rc, 0) == want, rc
+    print("PASS", count, fault, state)
 
 
 def main(build):
     with tempfile.TemporaryDirectory() as directory:
         probe = Path(directory) / "cache-state"
         source = Path(__file__).with_name("cache-state.c")
-        subprocess.run(["gcc", "-O2", "-fno-builtin", source, "-o", probe], check=True)
+        subprocess.run(["gcc-15", "-O2", "-fno-builtin", source, "-o", probe], check=True)
         loader = [build / "elf/ld.so", "--inhibit-cache", "--library-path", build]
         deps = subprocess.check_output([*loader, "--list", probe], env={}, text=True)
-        assert str(build / "libc.so.6") in deps
+        assert str(build / "libc.so.6") in deps, deps
         command = [*loader, probe]
         for count in (None, 0, 1, 16, 65535, 65536):
             check(command, count)
-        for call in (3, 4):
-            for action, expected in (("error=EAGAIN", "-1 EAGAIN"),
-                                     ("error=EPERM", "-1 EPERM"), ("retval=1", "0x1 ")):
-                check(command, fault=(call, action, expected))
+        for call in (1, 2):
+            for action in ("error=EAGAIN", "error=EPERM", "error=ENOSYS", "retval=0", "retval=1"):
+                check(command, fault=f"{action}:when={call}")
+        for count in (None, 0):
+            check(command, count, "error=EAGAIN:when=1+")
 
 
 if __name__ == "__main__":

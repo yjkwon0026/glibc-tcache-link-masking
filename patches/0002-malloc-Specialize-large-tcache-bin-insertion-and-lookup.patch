@@ -1,6 +1,6 @@
-From 029a1742e34e021d97124fd1e1f3199a7b15afef Mon Sep 17 00:00:00 2001
+From 31f50663ab44249909027c4000b4f8fe862f9c4c Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Tue, 22 Dec 2026 02:54:20 +0900
+Date: Thu, 24 Dec 2026 16:24:08 +0900
 Subject: [PATCH 2/2] malloc: Specialize large tcache bin insertion and lookup
 
 The shared walk tracks whether it stopped at an unencoded head
@@ -13,26 +13,15 @@ before equal sizes and remove the first exact match to retain
 LIFO order.
 
 Move large tcache bin lookup and its fallback out of __libc_malloc.
-With GCC 15.2 on x86-64 this avoids saving and restoring %rbx on
-hits in small tcache bins.
-
-On a Core i5-13600K, the four-slot bench-malloc-tcache loop took
-19.96% less time per iteration at 2 KiB and 20.67% less at 8 KiB
-than with the shared walk (glibc.malloc.tcache_max set to 2 MiB,
-12 pairs per size).  At the default limit it took 2.10% less
-across 36 pairs at 64, 512 and 1024 bytes.  With 16 workers,
-bench-malloc-thread took 2.04% longer per iteration than with the
-shared walk at the default limit (six pairs).  These median changes
-include the effect of outlining.
 ---
  malloc/malloc.c | 86 ++++++++++++++++++++++++++++---------------------
  1 file changed, 50 insertions(+), 36 deletions(-)
 
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 2421905b..560a9699 100644
+index e5dc39ad..a7ab9b28 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
-@@ -2906,51 +2906,70 @@ tcache_bin_head (size_t tc_idx)
+@@ -2923,51 +2923,70 @@ tcache_bin_head (size_t tc_idx)
    __asm__ ("" : "+r" (head));
    return head;
  }
@@ -133,9 +122,9 @@ index 2421905b..560a9699 100644
  
  static void tcache_init (mstate av);
  
-@@ -3172,14 +3191,9 @@ __libc_malloc (size_t bytes)
- 	  if (*head != (tcache_entry *) head)
- 	    return tcache_get_n (tc_idx, head, false);
+@@ -3193,14 +3212,9 @@ __libc_malloc (size_t bytes)
+ 	  if (mem != NULL)
+ 	    return mem;
  	}
        else
 -        {

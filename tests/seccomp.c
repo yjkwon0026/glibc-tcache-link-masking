@@ -50,10 +50,8 @@ check_blocked (long number)
       struct timespec now;
       if (number == SYS_getrandom)
         syscall (number, &byte, sizeof (byte), 0);
-      else if (number == SYS_clock_gettime)
-        syscall (number, CLOCK_MONOTONIC, &now);
       else
-        syscall (number);
+        syscall (number, CLOCK_MONOTONIC, &now);
       _exit (1);
     }
   int status;
@@ -74,8 +72,6 @@ main (int argc, char **argv)
     BPF_STMT (BPF_LD | BPF_W | BPF_ABS, offsetof (struct seccomp_data, nr)),
     BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_getrandom, 0, 1),
     BPF_STMT (BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
-    BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_gettid, 0, 1),
-    BPF_STMT (BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
     BPF_JUMP (BPF_JMP | BPF_JEQ | BPF_K, SYS_clock_gettime, 0, 1),
     BPF_STMT (BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
     BPF_STMT (BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
@@ -85,7 +81,6 @@ main (int argc, char **argv)
   assert (prctl (PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0);
 
   check_blocked (SYS_getrandom);
-  check_blocked (SYS_gettid);
   check_blocked (SYS_clock_gettime);
 
   for (int i = 0; i < 8; ++i)
