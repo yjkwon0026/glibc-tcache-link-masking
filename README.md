@@ -2,8 +2,8 @@
 
 This two-patch series changes how glibc stores links in all 76 tcache bins. It targets the GNU libc 2.44 release at `c3a3a9808ad3ab4a3336836833f83288b672ccbf`.
 
-1. [Per-cache masks and common end marker](patches/0001-malloc-Use-per-tcache-masks-and-common-end-marker.patch) replaces position-dependent link encoding with a per-cache 32-bit random mask, uses one common mask-derived odd end marker across all 76 bins, initializes the dummy heads statically in `.rodata`, bounds mask retries with a half-bit-flip fallback, and applies a 60% branch-probability hint to small-bin alignment checks. This patch works independently.
-2. [Large-bin insertion and lookup](patches/0002-malloc-Specialize-large-tcache-bin-insertion-and-lookup.patch) specializes large-bin head insertion and lookup with `tcache_walk_large`, `tcache_classify_ptr`, and out-of-line `tcache_put_large_walk` for zero callee-saved spills in `__libc_free`, and moves large-bin lookup and its fallback into `tcache_get_large_or_fallback` with matching base-only head addressing. Apply it after patch 1.
+1. [Per-cache masks and common end marker](patches/0001-malloc-Use-per-tcache-masks-and-common-end-marker.patch) replaces the position-dependent link encoding with a random 32-bit mask per cache. All 76 bins end in one odd marker derived from the mask. The patch also adds the glibc test `malloc/tst-tcache-link-mask`. It works independently.
+2. [Large-bin insertion and lookup](patches/0002-malloc-Specialize-large-tcache-bin-insertion-and-lookup.patch) handles the head of a large bin separately from its encoded links. `__libc_free` then saves no registers for small bins or for insertion at the head of a large bin. Large-bin lookup and its fallback move out of `__libc_malloc`. Apply it after patch 1.
 
 [Build and test](#build-and-test) · [Performance](#performance) · [Summary CSV](results/benchmarks.csv) · [Matched observations](results/paired-times.csv)
 
@@ -34,13 +34,15 @@ Let `A` be the address of the link field, `D` its signed offset to the successor
 
 ## Lookup and initialization
 
-- All 76 bins share the odd end marker `(uintptr_t) cache->link_mask | 1`. Small-bin lookup (`tcache_at_end_small`) uses `__builtin_expect_with_probability (!misaligned_mem (te), 1, 0.60)` (an experimental compile-time layout hint for GCC, not a runtime hit rate) so aligned hits fall through directly to removal while valid empty bins take one conditional jump before falling into `__libc_malloc2`, and any other unaligned value triggers the allocator diagnostic. Large-bin and aligned lookups validate heads and decoded links against `tcache_end (tcache)` before dereferencing `mem2chunk (te)`. The marker is never dereferenced.
-- Large bins remain sorted by size. Starting with patch 2, separate head fast paths and `tcache_walk_large` preserve size order, exact-size selection, and last-in, first-out reuse among equal sizes, sharing the common marker check through `tcache_classify_ptr`. Moving the cold interior insertion walk into a `noinline` tail-called `tcache_put_large_walk` and tail-calling `malloc_printerr_tail` on insertion errors keeps zero callee-saved spills in `__libc_free`, while passing `tcache_bin_head (tc_idx)` (`__builtin_assume_aligned`, no inline assembly) into `tcache_get_large_or_fallback` maintains matching base-only head addressing across `malloc` and `free`.
+- All 76 bins share the odd end marker `(uintptr_t) cache->link_mask | 1`. Lookup accepts an unaligned value as the end of a bin only if it equals the marker. Any other unaligned value triggers the allocator diagnostic before chunk metadata is read. The marker is never dereferenced.
+- Small-bin lookup (`tcache_at_end_small`) uses `__builtin_expect_with_probability` with 0.60. This is a compile-time layout hint, not a measured hit rate. GCC places the hit path first, and an empty bin takes one jump.
+- `tcache_first` reads a bin head with a volatile access. GCC then computes the address in one base register, as it does when `tcache_put` stores a head. On the measured P cores, a stored head reaches the next load faster this way. The read is plain C without inline assembly, and correctness does not depend on the generated addressing. In a reduced example, Clang 21 used an indexed load instead.
+- Large bins remain sorted by size. In patch 2, `tcache_walk_large` visits only the encoded links behind the head. Size order, exact-size selection and last-in, first-out reuse among equal sizes are preserved. Insertion behind the head runs in the out-of-line `tcache_put_large_walk`, and insertion errors use `malloc_printerr_tail`.
 - Both dummy caches (`inactive` and `disabled`) have zero slot counts, a zero mask, and static initializers setting all 76 heads to `(tcache_entry *) 1`. Because the marker is a constant integer rather than a self-pointer, both dummies are ready before `__ptmalloc_init` with zero dynamic relocations and no extra check on the lookup path.
 - In the x86-64 shared library the two dummies occupy 1,536 bytes in read-only `.rodata` (up from 768 bytes in stock glibc 2.44), leaving `.data.rel.ro` unchanged at 11,616 bytes and `.relr.dyn` unchanged at 272 bytes (0 added relocations). On i686, the two dummies occupy 920 bytes in `.rodata` and `.relr.dyn` stays unchanged at 284 bytes.
 - A zero cache count or failed cache allocation skips mask generation. After cache allocation succeeds, `tcache_link_mask` samples clock-based `random_bits()`, preserves `errno`, and requires a 32-bit word with 8 to 24 bits set (at least one quarter set and one quarter clear). Because `tcache_init` can run under an arena lock, retries are bounded to 8 attempts; if all 8 fail, XORing with `UINT32_MAX / 3` maps any rejected word into 9 to 23 set bits without disabling caching.
 - Clock-derived masks are not cryptographically secure. Samples may be correlated or repeated, and a stuck clock yields a predictable mask. Fork copies the calling thread's cache and mask. The double-free marker `tcache_key` remains separate. Mask generation adds no startup `getrandom` request.
-- The cache stores a single `uint32_t link_mask` with no separate TLS copy. Shutdown switches to the disabled dummy, drains the saved cache with its saved mask, and clears empty heads and `link_mask` with volatile stores. On this x86-64 build, `tcache_perthread_struct` grows from 760 to 768 bytes while libc `PT_TLS` remains unchanged at 128 bytes (72 bytes on i686).
+- The cache stores a single `uint32_t link_mask` with no separate TLS copy. Shutdown switches to the disabled dummy, drains the saved cache with its saved mask, and clears the whole structure with `explicit_bzero` before freeing it. On this x86-64 build, `tcache_perthread_struct` grows from 760 to 768 bytes while libc `PT_TLS` remains unchanged at 128 bytes (72 bytes on i686).
 
 ## Performance
 
@@ -52,22 +54,28 @@ Measured across 288 balanced launches covering all 8 workloads (35 metrics total
 
 | Driver | Cores | Workload | Patch 1 vs stock | Patch 2 vs Patch 1 | Full (1+2) vs stock | Faster |
 | :--- | :---: | :--- | ---: | ---: | ---: | ---: |
-| `thread` | Hybrid | 16 workers, mixed sizes | −5.99% | +1.31% | **−5.20%** | 11/12 |
-| `simple` | P | 64 B, single-thread (×400) | +0.14% | +7.25% | **+7.02%** | 0/12 |
-| `tcache` | P | 64 B, 4-slot | +10.51% | −0.02% | **+10.46%** | 0/12 |
-| `tcache` | E | 64 B, 4-slot | −5.22% | −0.00% | **−4.83%** | 12/12 |
-| `tcache` | P | 1 KiB, 4-slot | +10.39% | −0.09% | **+10.50%** | 0/12 |
-| `tcache` | P | 2 KiB, 4-slot (`2 MiB` limit) | +8.62% | −11.32% | **−3.17%** | 12/12 |
-| `tcache` | P | 8 KiB, 4-slot (`2 MiB` limit) | +9.51% | −10.89% | **−2.99%** | 12/12 |
-| `tcache` | P | 64 B, 1-slot | −1.76% | −0.05% | **−1.84%** | 12/12 |
-| `tcache` | E | 64 B, 1-slot | −3.13% | +0.00% | **−2.66%** | 8/12 |
-| `tcache` | P | 1 KiB, 1-slot | −1.78% | +0.03% | **−1.79%** | 11/12 |
-| `tcache` | P | 2 KiB, 1-slot (`2 MiB` limit) | +8.24% | −9.29% | **−1.69%** | 12/12 |
-| `tcache` | P | 8 KiB, 1-slot (`2 MiB` limit) | +8.44% | −9.42% | **−1.90%** | 11/12 |
+| `thread` | Hybrid | 16 workers, mixed sizes | −2.95% | +0.74% | **−2.02%** | 8/12 |
+| `simple` | P | 64 B, single-thread (×400) | −0.88% | +4.95% | **+4.21%** | 1/12 |
+| `tcache` | P | 64 B, 4-slot | +4.64% | +0.30% | **+4.71%** | 0/12 |
+| `tcache` | E | 64 B, 4-slot | −1.87% | +0.69% | **+0.08%** | 5/12 |
+| `tcache` | P | 1 KiB, 4-slot | +3.17% | +0.30% | **+3.64%** | 1/12 |
+| `tcache` | P | 2 KiB, 4-slot (`2 MiB` limit) | +5.27% | −11.12% | **−6.51%** | 12/12 |
+| `tcache` | P | 8 KiB, 4-slot (`2 MiB` limit) | +5.05% | −11.10% | **−6.36%** | 12/12 |
+| `tcache` | P | 64 B, 1-slot | −7.47% | +0.02% | **−7.57%** | 12/12 |
+| `tcache` | E | 64 B, 1-slot | −1.00% | +0.61% | **+1.59%** | 5/12 |
+| `tcache` | P | 1 KiB, 1-slot | −7.71% | −0.11% | **−7.87%** | 12/12 |
+| `tcache` | P | 2 KiB, 1-slot (`2 MiB` limit) | +5.96% | −7.76% | **−2.15%** | 12/12 |
+| `tcache` | P | 8 KiB, 1-slot (`2 MiB` limit) | +6.03% | −7.63% | **−2.09%** | 11/12 |
 
 Driver names refer to `bench-malloc-thread`, `bench-malloc-simple`, and `bench-malloc-tcache`. `P` and `E` denote performance and efficiency cores; `Hybrid` allows all cores (`0–19`). Only the 2 KiB and 8 KiB `tcache` workloads set `glibc.malloc.tcache_max=2097152`; all other runs use the default limit. Both 1-slot and 4-slot `tcache` loops perform one allocation and one free per steady-state iteration.
 
-For the four-slot P-core workloads at 2 and 8 KiB, patch 2 changed time per iteration by `−11.32%` and `−10.89%` relative to patch 1 (12/12 faster each), bringing both below stock. In the single-threaded 64 B P-core test, patch 1 alone stayed within `+0.24%` at ×100 and `−0.64%` at ×1600 relative to stock, whereas adding patch 2 shifted `_int_free_chunk` and `_int_malloc` by `+0x80` bytes (from emitting `tcache_put_large_walk`) and moved the full series to `+4.90%` at ×100 and `+5.22%` at ×1600 relative to stock.
+**Remaining cost.** The four-slot P-core loops at 64 B and 1 KiB stay slower than stock because `malloc` must load the mask. The previous release of this series measured `+10.46%` and `+10.50%` there.
+
+**One-slot gain.** Most of the gain in the one-slot loops at 64 B and 1 KiB comes from how the head is addressed, not from the mask. Stock glibc with the same addressing also became faster in that loop.
+
+**Large bins.** Patch 1 alone is slower than stock at 2 and 8 KiB. Patch 2 removes this cost.
+
+**Code placement.** The 64 B single-thread batches at ×100, ×400 and ×1600 measured `−0.31%`, `−0.88%` and `−0.95%` with patch 1 and `+2.56%`, `+4.21%` and `+3.46%` with both patches. In a padded copy of the final library, moving only `__libc_malloc` by 16 to 48 bytes, without changing any instruction, lowered the ×400 time by 2.8% to 3.7%. Results on other builds can differ by a similar amount.
 
 ### 1 KiB simple-batch breakdown
 
@@ -75,26 +83,28 @@ Measured within the same 288-launch P-core run of `bench-malloc-simple` at 1 KiB
 
 | Arena and mode | Batch | Patch 1 vs stock | Patch 2 vs Patch 1 | Full (1+2) vs stock | Faster |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Main arena, post-join (MT) | 25 | −0.76% | −0.22% | **−1.04%** | 11/12 |
-| Main arena, post-join (MT) | 400 | −0.19% | +0.20% | **+0.29%** | 4/12 |
-| Main arena, single-thread (ST) | 25 | +0.22% | −0.25% | **+0.23%** | 5/12 |
-| Main arena, single-thread (ST) | 400 | −0.36% | −0.04% | **−0.29%** | 7/12 |
-| Thread arena | 25 | +1.44% | −2.43% | **−1.42%** | 12/12 |
-| Thread arena | 400 | −0.05% | +0.21% | **+0.26%** | 4/12 |
+| Main arena, post-join (MT) | 25 | −0.55% | +0.28% | **−0.28%** | 8/12 |
+| Main arena, post-join (MT) | 400 | −0.11% | +0.00% | **−0.17%** | 9/12 |
+| Main arena, single-thread (ST) | 25 | −1.13% | −1.55% | **−2.47%** | 11/12 |
+| Main arena, single-thread (ST) | 400 | −0.37% | −0.08% | **−0.34%** | 11/12 |
+| Thread arena | 25 | −0.81% | +0.48% | **−0.54%** | 9/12 |
+| Thread arena | 400 | −0.06% | +0.12% | **+0.06%** | 2/12 |
 
-All 12 1 KiB `bench-malloc-simple` metrics stayed between `−1.42%` and `+0.98%` of stock with both patches. Because small code-placement shifts can affect mixed tcache/arena batches on P cores (such as the 64 B single-thread batches above), patch 1 can be used standalone when default `tcache_max` leaves large bins unused.
+All 12 1 KiB `bench-malloc-simple` metrics stayed between `−2.47%` and `+1.57%` of stock with both patches.
 
 ### Dataset and host details
 
 [Summary CSV](results/benchmarks.csv) reports all 105 cumulative comparisons across all 35 metrics, including faster counts and observed min–max ranges. [Matched observations](results/paired-times.csv) contain all 420 three-library block records (`stock`, `p1`, `p12`) with their within-block positions and native driver timing units. Each workload ran two 6-block rounds covering all 6 permutations of the three libraries twice (so each library occupied every position 4 times). All observations, including outliers, are retained.
 
-Measurements used the three unmodified glibc 2.44 drivers on one Core i5-13600K with Linux 7.0.0-48-generic, the `powersave` governor, GCC 15.2.0, and GNU ld 2.46. Each process used the same shared loader and `libm`, and the runner verified the resolved `libc.so.6` digest before timing. Single-worker runs executed six concurrent blocks pinned to CPUs `0,2,4,6,8,10` (P) or `12–17` (E); 16-worker runs ran one process at a time across CPUs `0–19`. Results describe this configuration only.
+Measurements used the three unmodified glibc 2.44 drivers on one Core i5-13600K with Linux 7.0.0-56-generic, the `powersave` governor, GCC 15.2.0, and GNU ld 2.46. Each process used the same shared loader and `libm`, and the runner verified the resolved `libc.so.6` digest before timing. Single-worker runs executed six concurrent blocks pinned to CPUs `0,2,4,6,8,10` (P) or `12–17` (E); 16-worker runs ran one process at a time across CPUs `0–19`. Results describe this configuration only.
 
 ## Validation
 
-On Linux x86-64, independent clean glibc 2.44 builds of both patch 1 and patches 1+2 passed 319 checks with 42 unsupported HugeTLB tests and zero failures ([malloc test summary](results/malloc-check.sum), identical at both stages). On Linux i686 (`-m32 -march=i686`), an independent clean build of patches 1+2 passed 316 checks with 42 unsupported and zero failures ([i686 malloc summary](results/i686-malloc-check.sum)). See [check totals](results/check-totals.txt) for top-level and external test counts.
+On Linux x86-64, independent clean glibc 2.44 builds of both patch 1 and patches 1+2 passed 324 checks with 43 unsupported HugeTLB tests and zero failures ([malloc test summary](results/malloc-check.sum), identical at both stages). On Linux i686 (`-m32 -march=i686`), an independent clean build of patches 1+2 passed 321 checks with 43 unsupported and zero failures ([i686 malloc summary](results/i686-malloc-check.sum)). See [check totals](results/check-totals.txt) for top-level and external test counts.
 
 At both x86-64 stages, the independently built `libc.so` matches the timed library byte-for-byte in `.text`, `.rodata`, `.data.rel.ro`, `.relr.dyn`, `.data`, `.tdata`, and the stripped binary image (`objcopy -O binary -R .note.gnu.build-id`).
+
+The new glibc test `tst-tcache-link-mask` checks the stored links and passed in all variants that ran. It fails on stock glibc 2.44.
 
 External tests exercise [lifecycle and sorted bins](tests/run.sh), [terminal-link parity and unaligned-link detection](tests/unaligned.c), [early allocations and new namespaces](tests/early.sh), [startup error handling](tests/startup.py), and [lazy initialization under seccomp](tests/seccomp.c). All 71 external checks passed at both x86-64 stages, and i686 stage 2 passed all 13 `unaligned.c` checks (2 sanity/parity and 11 `SIGABRT`) plus 35 startup fault-injection, lifecycle, and sorted-bin checks. Static GNU Hurd remains untested.
 

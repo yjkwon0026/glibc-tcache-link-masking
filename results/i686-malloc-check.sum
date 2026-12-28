@@ -304,6 +304,12 @@ PASS: malloc/tst-safe-linking-malloc-largetcache
 PASS: malloc/tst-safe-linking-threaded-main
 PASS: malloc/tst-safe-linking-threaded-worker
 PASS: malloc/tst-scratch_buffer
+PASS: malloc/tst-tcache-link-mask
+PASS: malloc/tst-tcache-link-mask-malloc-hugetlb1
+UNSUPPORTED: malloc/tst-tcache-link-mask-malloc-hugetlb2
+PASS: malloc/tst-tcache-link-mask-malloc-largetcache
+PASS: malloc/tst-tcache-link-mask-threaded-main
+PASS: malloc/tst-tcache-link-mask-threaded-worker
 PASS: malloc/tst-tcfree1
 PASS: malloc/tst-tcfree1-malloc-check
 PASS: malloc/tst-tcfree1-malloc-hugetlb1
