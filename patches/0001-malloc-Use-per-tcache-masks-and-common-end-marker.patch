@@ -1,4 +1,4 @@
-From e5a676e7a42465d6cb6cd2718dd7758036ef72da Mon Sep 17 00:00:00 2001
+From 96b576b70f225eeef319645c4ad6996b54e180fc Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
 Date: Mon, 28 Dec 2026 14:20:00 +0900
 Subject: [PATCH 1/2] malloc: Use per-tcache masks and common end marker
@@ -29,11 +29,11 @@ Apply a 60% branch-probability hint on small-bin alignment checks
 (tcache_at_end_small) so aligned hits fall through while valid empty
 bins take one conditional jump before the fallback path.
 ---
- malloc/malloc.c | 156 +++++++++++++++++++++++++++++++++---------------
- 1 file changed, 109 insertions(+), 47 deletions(-)
+ malloc/malloc.c | 166 +++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 114 insertions(+), 52 deletions(-)
 
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 8fe8b18..f344187 100644
+index 8fe8b18..f4e237b 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -313,19 +313,6 @@ verify (PTRDIFF_MAX <= SIZE_MAX / 2);
@@ -98,27 +98,31 @@ index 8fe8b18..f344187 100644
  static __thread tcache_perthread_struct *tcache =
    (tcache_perthread_struct *) &__tcache_dummy.inactive;
  
-@@ -2817,6 +2812,14 @@ large_csize2tidx(size_t nb)
+@@ -2817,8 +2812,16 @@ large_csize2tidx(size_t nb)
    return idx + TCACHE_SMALL_BINS;
  }
  
-+/* Heads are plain.  XOR encodes and decodes links with the same mask
-+   throughout a cache, so interior links can be copied directly.  */
+-/* Caller must ensure that we know tc_idx is valid and there's room
+-   for more chunks.  */
++/* Bin heads are plain.  Every next field in a cache uses the same
++   mask, so splicing two interior links needs no re-encoding.  */
 +static __always_inline tcache_entry *
-+tcache_xor_link (tcache_entry *link, uint32_t mask)
++tcache_xor_link (const tcache_perthread_struct *cache, tcache_entry *link)
 +{
-+  return (tcache_entry *) ((uintptr_t) link ^ mask);
++  return (tcache_entry *) ((uintptr_t) link ^ cache->link_mask);
 +}
 +
- /* Caller must ensure that we know tc_idx is valid and there's room
-    for more chunks.  */
++/* Insert at EP in a bin with a free slot.  MANGLED is true when EP
++   points to an encoded next field and false for a plain head.  */
  static __always_inline void
-@@ -2830,13 +2833,13 @@ tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
+ tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
+ {
+@@ -2830,20 +2833,19 @@ tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
  
    if (!mangled)
      {
 -      e->next = PROTECT_PTR (&e->next, *ep);
-+      e->next = tcache_xor_link (*ep, tcache->link_mask);
++      e->next = tcache_xor_link (tcache, *ep);
        *ep = e;
      }
    else
@@ -126,34 +130,43 @@ index 8fe8b18..f344187 100644
 -      e->next = PROTECT_PTR (&e->next, REVEAL_PTR (*ep));
 -      *ep = PROTECT_PTR (ep, e);
 +      e->next = *ep;
-+      *ep = tcache_xor_link (e, tcache->link_mask);
++      *ep = tcache_xor_link (tcache, e);
      }
    --(tcache->num_slots[tc_idx]);
  }
-@@ -2851,15 +2854,15 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
+ 
+-/* Caller must ensure that we know tc_idx is valid and there's
+-   available chunks to remove.  Removes chunk from the middle of the
+-   list.  */
++/* Remove the entry at EP.  The caller has ruled out the end marker.
++   EP and MANGLED have the same meaning as in tcache_put_n.  */
+ static __always_inline void *
+ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
+ {
+@@ -2851,15 +2853,15 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
    if (!mangled)
      e = *ep;
    else
 -    e = REVEAL_PTR (*ep);
-+    e = tcache_xor_link (*ep, tcache->link_mask);
++    e = tcache_xor_link (tcache, *ep);
  
    if (__glibc_unlikely (misaligned_mem (e)))
      malloc_printerr ("malloc(): unaligned tcache chunk detected");
  
    if (!mangled)
 -    *ep = REVEAL_PTR (e->next);
-+    *ep = tcache_xor_link (e->next, tcache->link_mask);
++    *ep = tcache_xor_link (tcache, e->next);
    else
 -    *ep = PROTECT_PTR (ep, REVEAL_PTR (e->next));
 +    *ep = e->next;
  
    ++(tcache->num_slots[tc_idx]);
    e->key = 0;
-@@ -2879,17 +2882,40 @@ tcache_get (size_t tc_idx)
+@@ -2879,17 +2881,40 @@ tcache_get (size_t tc_idx)
    return tcache_get_n (tc_idx, &tcache->entries[tc_idx], false);
  }
  
-+/* The end marker is the only valid unaligned value.  */
++/* Only the end marker may be unaligned.  */
 +static __always_inline bool
 +tcache_at_end (tcache_entry *te)
 +{
@@ -164,8 +177,8 @@ index 8fe8b18..f344187 100644
 +  malloc_printerr ("malloc(): unaligned tcache chunk detected");
 +}
 +
-+/* Use a mild hit bias on small lookups so the hit falls through while
-+   an empty bin takes one conditional jump before the fallback path.  */
++/* Keep the hit bias on the small-bin alignment test.  Applying it to
++   the result of tcache_at_end changes the layout of the hit path.  */
 +static __always_inline bool
 +tcache_at_end_small (tcache_entry *te)
 +{
@@ -188,11 +201,11 @@ index 8fe8b18..f344187 100644
      {
        tep = & (te->next);
 -      te = REVEAL_PTR (te->next);
-+      te = tcache_xor_link (te->next, tcache->link_mask);
++      te = tcache_xor_link (tcache, te->next);
        *mangled = true;
      }
  
-@@ -2916,7 +2942,8 @@ tcache_get_large (size_t tc_idx, size_t nb)
+@@ -2916,7 +2941,8 @@ tcache_get_large (size_t tc_idx, size_t nb)
    tcache_entry *te;
    entry = tcache_location_large (nb, tc_idx, &mangled, &te);
  
@@ -202,7 +215,7 @@ index 8fe8b18..f344187 100644
      return NULL;
  
    return tcache_get_n (tc_idx, entry, mangled);
-@@ -2939,17 +2966,17 @@ tcache_get_align (size_t nb, size_t alignment)
+@@ -2939,17 +2965,17 @@ tcache_get_align (size_t nb, size_t alignment)
        bool mangled = false;
        size_t csize = 0;
  
@@ -214,7 +227,7 @@ index 8fe8b18..f344187 100644
          {
            tep = & (te->next);
 -          te = REVEAL_PTR (te->next);
-+          te = tcache_xor_link (te->next, tcache->link_mask);
++          te = tcache_xor_link (tcache, te->next);
            mangled = true;
          }
  
@@ -223,7 +236,7 @@ index 8fe8b18..f344187 100644
  	  && csize == nb
  	  && PTR_IS_ALIGNED (te, alignment))
  	return tcache_get_n (tc_idx, tep, mangled);
-@@ -2962,14 +2989,15 @@ tcache_get_align (size_t nb, size_t alignment)
+@@ -2962,14 +2988,15 @@ tcache_get_align (size_t nb, size_t alignment)
  static __attribute__ ((noinline)) void
  tcache_double_free_verify (tcache_entry *e)
  {
@@ -237,11 +250,11 @@ index 8fe8b18..f344187 100644
 -	   tmp;
 -	   tmp = REVEAL_PTR (tmp->next), ++cnt)
 +	   tmp != end;
-+	   tmp = tcache_xor_link (tmp->next, tcache->link_mask), ++cnt)
++	   tmp = tcache_xor_link (tcache, tmp->next), ++cnt)
  	{
  	  if (cnt >= mp_.tcache_count)
  	    malloc_printerr ("free(): too many chunks detected in tcache");
-@@ -3001,27 +3029,57 @@ tcache_thread_shutdown (void)
+@@ -3001,27 +3028,58 @@ tcache_thread_shutdown (void)
  
    /* Free all of the entries and the tcache itself back to the arena
       heap for coalescing.  */
@@ -256,18 +269,19 @@ index 8fe8b18..f344187 100644
  	    malloc_printerr ("tcache_thread_shutdown(): "
  			     "unaligned tcache chunk detected");
 -	  tcache_tmp->entries[i] = REVEAL_PTR (e->next);
-+	  tcache_tmp->entries[i]
-+	    = tcache_xor_link (e->next, tcache_tmp->link_mask);
++	  tcache_tmp->entries[i] = tcache_xor_link (tcache_tmp, e->next);
  	  e->key = 0;
  	  p = mem2chunk (e);
  	  _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
  	}
      }
  
-+  /* Clear all mask material before releasing the cache.  */
++  /* The empty heads still contain the mask-derived end marker.
++     Use volatile stores so the compiler retains the wipe before free.  */
++  volatile tcache_perthread_struct *cache = tcache_tmp;
 +  for (i = 0; i < TCACHE_MAX_BINS; ++i)
-+    *(tcache_entry *volatile *) &tcache_tmp->entries[i] = NULL;
-+  *(volatile uint32_t *) &tcache_tmp->link_mask = 0;
++    cache->entries[i] = NULL;
++  cache->link_mask = 0;
    p = mem2chunk (tcache_tmp);
    _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
  }
