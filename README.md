@@ -2,7 +2,7 @@
 
 This [patch](patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch) replaces the position-dependent encoding of tcache links with a random 32-bit mask per cache. The mask also ends each list in place of NULL. It changes 96 lines of `malloc.c` (65 added, 31 removed), adds the glibc test `malloc/tst-tcache-link-mask` and targets glibc master at `7fd45ac385265c8dab12d562c43fcd32709c7b21` (2.44.9000). All results below compare patched and stock builds of that commit.
 
-[Build and test](#build-and-test) · [Performance](#performance) · [Summary CSV](results/benchmarks.csv) · [Matched observations](results/paired-times.csv) · [Function cycles](results/function-cycles.csv)
+[Build and test](#build-and-test) · [Performance](#performance) · [Summary CSV](results/benchmarks.csv) · [Matched observations](results/paired-times.csv) · [Function cycles](results/function-cycles.csv) · [Instruction counts](results/instructions.csv)
 
 ## Threat model
 
@@ -83,6 +83,19 @@ Driver names refer to `bench-malloc-tcache`, `bench-malloc-simple` and `bench-ma
 | 1 (P cores) | `free` | 10.50 | 10.46 | −0.34% | 22/36 |
 | 1 (P cores) | Both | 23.04 | 23.32 | +0.96% | 6/36 |
 | 16 (all cores) | Both | 30.26 | 30.33 | −0.14% | 4/8 |
+
+**Instructions and loads.** These are retired user events per `malloc`/`free` pair in the four-slot loop of `bench-malloc-tcache` on P cores, including the loop itself. Each value is the median of 12 `perf` runs. The one-slot loop shows the same differences.
+
+| Block size | Event | Stock | Patched | Change |
+| :--- | :--- | ---: | ---: | ---: |
+| 64 B, 1 KiB | Instructions | 81 | 79 | −2 |
+| 64 B, 1 KiB | Loads | 20 | 22 | +2 |
+| 64 B, 1 KiB | Stores | 10 | 10 | 0 |
+| 2 KiB, 8 KiB (`2 MiB` limit) | Instructions | 105 | 108 | +3 |
+| 2 KiB, 8 KiB (`2 MiB` limit) | Loads | 24 | 27 | +3 |
+| 2 KiB, 8 KiB (`2 MiB` limit) | Stores | 11 | 12 | +1 |
+
+In the disassembly, the small-bin hit path has 29 instructions in `malloc` (stock 30) and 32 in `free` (stock 33). Small bins are therefore slower despite executing fewer instructions, which points to the added mask loads. The counts depend on the compiler and the architecture.
 
 ### Dataset and host details
 
