@@ -17,7 +17,7 @@ def check(command, count=None, fault=None):
     calls = re.findall(r"^getrandom\([^,]+, (\w+), (\w+)\)\s+= (.+)$",
                        result.stderr, re.MULTILINE)
     assert len(calls) == result.stderr.count("getrandom(") == 2, result.stderr
-    for i, ((size, flags, rc), want) in enumerate(zip(calls, (16, 16)), 1):
+    for i, ((size, flags, rc), want) in enumerate(zip(calls, (16, 8)), 1):
         assert int(size, 0) == want and int(flags, 0) == 1, calls
         if fault and fault.endswith((f"when={i}", "when=1+")):
             assert "(INJECTED)" in rc, rc
