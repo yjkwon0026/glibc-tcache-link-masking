@@ -1,4 +1,5 @@
 PASS: malloc/check-abi-libc_malloc_debug
+PASS: malloc/check-cxx-linkage
 PASS: malloc/check-installed-headers-c
 PASS: malloc/check-installed-headers-cxx
 PASS: malloc/check-obsolete-constructs

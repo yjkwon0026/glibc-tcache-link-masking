@@ -1,6 +1,6 @@
-# Random per-tcache mask for Safe-Linking in glibc 2.44
+# Random per-tcache mask for Safe-Linking in glibc master
 
-This [patch](patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch) replaces the position-dependent encoding of tcache links with a random 32-bit mask per cache. The mask also ends each list in place of NULL. It changes 96 lines of `malloc.c` (65 added, 31 removed), adds the glibc test `malloc/tst-tcache-link-mask` and targets the GNU libc 2.44 release at `c3a3a9808ad3ab4a3336836833f83288b672ccbf`.
+This [patch](patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch) replaces the position-dependent encoding of tcache links with a random 32-bit mask per cache. The mask also ends each list in place of NULL. It changes 96 lines of `malloc.c` (65 added, 31 removed), adds the glibc test `malloc/tst-tcache-link-mask` and targets glibc master at `7fd45ac385265c8dab12d562c43fcd32709c7b21` (2.44.9000). All results below compare patched and stock builds of that commit.
 
 [Build and test](#build-and-test) · [Performance](#performance) · [Summary CSV](results/benchmarks.csv) · [Matched observations](results/paired-times.csv)
 
@@ -27,7 +27,7 @@ Let `A` be the address of the link field, `D` its signed offset to the successor
 
 **Multiple observations.** XORing two words encoded with the same mask cancels the mask and reveals the XOR of the targets. Knowing their relative distance need not determine a unique pair. Additional constraints may further narrow the candidates. Multi-link disclosure bounds remain open, and the timing results do not measure residual disclosure.
 
-**Integrity.** The scheme does not authenticate links. Moving an encoded link within one cache preserves its decoded value, and writing zero to a link ends the list there. Checks are those of stock: `malloc`, `calloc` and thread exit abort on an unaligned entry before using it. Walks through large bins and aligned lookups read the size of each entry before checking its alignment, so a corrupt link there can crash without a diagnostic. The previous two-patch version of this repository checked each step.
+**Integrity.** The scheme does not authenticate links. Moving an encoded link within one cache preserves its decoded value, and writing zero to a link ends the list there. Checks are those of stock: `malloc`, `calloc` and thread exit abort on an unaligned entry before using it. Walks through large bins and aligned lookups read the size of each entry before checking its alignment, so a corrupt link there can crash without a diagnostic.
 
 ## Implementation
 
@@ -44,41 +44,43 @@ Each percentage is the median of `100 × (patched / stock − 1)` in time per it
 
 | Driver | Cores | Workload | Patched vs stock | Faster |
 | :--- | :---: | :--- | ---: | ---: |
-| `tcache` | P | 64 B, 4-slot | +10.42% | 1/36 |
-| `tcache` | P | 1 KiB, 4-slot | +10.31% | 0/36 |
-| `tcache` | P | 64 B, 1-slot | −1.77% | 30/36 |
-| `tcache` | P | 1 KiB, 1-slot | −1.77% | 24/36 |
-| `tcache` | E | 64 B, 4-slot | −1.52% | 28/36 |
-| `tcache` | E | 64 B, 1-slot | −2.83% | 26/36 |
-| `tcache` | P | 2 KiB, 4-slot (`2 MiB` limit) | +5.31% | 0/36 |
-| `tcache` | P | 2 KiB, 1-slot (`2 MiB` limit) | +1.22% | 2/36 |
-| `tcache` | P | 8 KiB, 4-slot (`2 MiB` limit) | +5.58% | 0/36 |
-| `tcache` | P | 8 KiB, 1-slot (`2 MiB` limit) | +1.35% | 2/36 |
-| `simple` | P | 64 B, single-thread (×25) | −1.98% | 32/36 |
-| `simple` | P | 64 B, single-thread (×400) | +1.04% | 4/36 |
-| `simple` | P | 1 KiB, single-thread (×25) | −1.86% | 34/36 |
-| `simple` | P | 1 KiB, single-thread (×400) | −0.72% | 32/36 |
-| `thread` | Hybrid | 16 workers, mixed sizes | −0.52% | 22/36 |
+| `tcache` | P | 64 B, 4-slot | +9.66% | 1/36 |
+| `tcache` | P | 64 B, 1-slot | −1.76% | 25/36 |
+| `tcache` | P | 1 KiB, 4-slot | +10.18% | 3/36 |
+| `tcache` | P | 1 KiB, 1-slot | −1.75% | 23/36 |
+| `tcache` | E | 64 B, 4-slot | +1.15% | 11/36 |
+| `tcache` | E | 64 B, 1-slot | +0.31% | 15/36 |
+| `tcache` | P | 2 KiB, 4-slot (`2 MiB` limit) | +6.62% | 0/36 |
+| `tcache` | P | 2 KiB, 1-slot (`2 MiB` limit) | +2.42% | 7/36 |
+| `tcache` | P | 8 KiB, 4-slot (`2 MiB` limit) | +6.63% | 2/36 |
+| `tcache` | P | 8 KiB, 1-slot (`2 MiB` limit) | +2.70% | 3/36 |
+| `simple` | P | 64 B, single-thread (×25) | +3.72% | 7/36 |
+| `simple` | P | 64 B, single-thread (×400) | +0.86% | 7/36 |
+| `simple` | P | 64 B, main arena after thread creation (×25) | +4.84% | 0/36 |
+| `simple` | P | 1 KiB, single-thread (×25) | +1.72% | 12/36 |
+| `simple` | P | 1 KiB, single-thread (×400) | −0.35% | 28/36 |
+| `simple` | P | 1 KiB, main arena after thread creation (×25) | +3.75% | 1/36 |
+| `thread` | Hybrid | 16 workers, mixed sizes | +0.95% | 14/36 |
 
-Driver names refer to `bench-malloc-tcache`, `bench-malloc-simple` and `bench-malloc-thread`. `P` and `E` denote performance and efficiency cores. `Hybrid` allows all cores (`0–19`). Only the 2 KiB and 8 KiB workloads set `glibc.malloc.tcache_max=2097152`. All other `simple` batches stayed between `−1.98%` and `+1.04%`, except 64 B post-join batches of 25, which measured `−6.07%`.
+Driver names refer to `bench-malloc-tcache`, `bench-malloc-simple` and `bench-malloc-thread`. `P` and `E` denote performance and efficiency cores. `Hybrid` allows all cores (`0–19`). Only the 2 KiB and 8 KiB workloads set `glibc.malloc.tcache_max=2097152`. All other `simple` batches stayed between `−0.50%` and `+2.69%`.
 
-**Four-slot loop.** `malloc` and `free` must load the mask, whereas stock derives its mask from an address already in a register. This makes the four-slot P-core loops about 10% slower for small bins and about 5% slower for large bins. Code placement hardly matters. Moving `__libc_malloc` and everything after it by 0, 16, 32 and 48 bytes gave +8.5%, +8.9%, +9.2% and +9.4% cycles against stock (64 B, 6 blocks). The one-slot loop is less stable: the same separate run gave about +7%, against −1.77% in the table.
+**Four-slot loop.** `malloc` and `free` must load the mask, whereas stock derives its mask from an address already in a register. This makes the four-slot P-core loops about 10% slower for small bins and about 7% slower for large bins. All three runs agree on both figures to within one percentage point.
 
-**Previous version.** The previous commit of this repository measured +6.4% to +6.7% for the small four-slot loops and about −6% for the one-slot loops. It also changed how `malloc`, `calloc` and `free` address the bin heads. That change is independent of the mask and applies to stock as well, so it was removed from this patch.
+**One-slot loop.** The small-bin one-slot result on P cores is not stable. Its median was about −1.8% in the first two runs and positive in the third (+3.2% at 64 B and +7.4% at 1 KiB).
 
 ### Dataset and host details
 
-[Summary CSV](results/benchmarks.csv) reports all 35 metrics with faster counts and observed ranges. [Matched observations](results/paired-times.csv) contain all 1,260 pairs from three runs (`x1`, `x2`, `x3`) of 12 balanced blocks each. The runs also timed the previous version of the patch. All pairs of the three runs are included. A few launches were disturbed and differ by up to 38% within a pair. They are kept, and the medians are robust to them.
+[Summary CSV](results/benchmarks.csv) reports all 35 metrics with faster counts and observed ranges. [Matched observations](results/paired-times.csv) contain all 1,260 pairs from three runs (`x1`, `x2`, `x3`) of 12 balanced blocks each. All pairs of the three runs are included. A few launches were disturbed, and single pairs differ by up to 23%. They are kept, and the medians are robust to them.
 
-Measurements used the three unmodified glibc 2.44 drivers on one Core i5-13600K with Linux 7.0.0-56-generic, the `powersave` governor, GCC 15.2.0 and GNU ld 2.46. Each process used the same shared loader and `libm`, and the runner verified the resolved `libc.so.6` digest before timing. Single-worker runs executed six concurrent blocks pinned to CPUs `0,2,4,6,8,10` (P) or `12–17` (E). 16-worker runs ran one process at a time across CPUs `0–19`. Results describe this configuration only.
+Measurements used the three unmodified drivers of the same master commit on one Core i5-13600K with Linux 7.0.0-56-generic, the `powersave` governor, GCC 15.2.0 and GNU ld 2.46. Each process used the loader and `libm` of the stock build, and the runner verified the resolved `libc.so.6` digest before timing. Single-worker runs executed six concurrent blocks pinned to CPUs `0,2,4,6,8,10` (P) or `12–17` (E). 16-worker runs ran one process at a time across CPUs `0–19`. Results describe this configuration only.
 
 ## Validation
 
-On Linux x86-64, a clean glibc 2.44 build from the patch passed 324 checks with 43 unsupported HugeTLB tests and zero failures ([malloc test summary](results/malloc-check.sum)). On Linux i686 (`-m32 -march=i686`), a clean build passed 321 checks with 43 unsupported and zero failures ([i686 malloc summary](results/i686-malloc-check.sum)). See [check totals](results/check-totals.txt) for top-level and external test counts.
+On Linux x86-64, a clean master build with the patch passed 326 checks with 43 unsupported HugeTLB tests and zero failures ([malloc test summary](results/malloc-check.sum)). On Linux i686 (`-m32 -march=i686`), a clean build passed 321 checks with 43 unsupported and zero failures ([i686 malloc summary](results/i686-malloc-check.sum)). Stock master passed 321 with 42 unsupported. The difference is the new test. See [check totals](results/check-totals.txt) for top-level and external test counts.
 
-The clean x86-64 `libc.so` matches the timed library byte-for-byte in `.text`, `.rodata`, `.data.rel.ro`, `.relr.dyn`, `.data`, `.tdata` and the stripped binary image (`objcopy -O binary -R .note.gnu.build-id`).
+The timed x86-64 library is the `libc.so` of this clean build.
 
-The new glibc test `tst-tcache-link-mask` checks the stored links and passed in all variants that ran. It fails on stock glibc 2.44.
+The new glibc test `tst-tcache-link-mask` checks the stored links and passed in all variants that ran. It fails on stock master.
 
 External tests exercise [lifecycle and sorted bins](tests/run.sh), [terminal links and unaligned-link detection](tests/unaligned.c), [early allocations and new namespaces](tests/early.sh), [startup error handling](tests/startup.py) and [lazy initialization under seccomp](tests/seccomp.c). All 63 external checks passed on x86-64. On i686, all 5 `unaligned.c` checks and 35 startup fault-injection, lifecycle and sorted-bin checks passed. Static GNU Hurd remains untested.
 
@@ -86,15 +88,15 @@ On this system the startup probe observed stock `getrandom` requests (`16` and `
 
 ## Build and test
 
-Start in this repository with the GNU libc 2.44 release archive, the glibc build prerequisites, GCC 15, Python 3, and `strace` with fault injection support. These commands build locally without replacing the host libc.
+Start in this repository with Git, the glibc build prerequisites, GCC 15, Python 3, and `strace` with fault injection support. These commands build locally without replacing the host libc.
 
 ```sh
 set -e
-echo '37f600f2bef3c5e8300147059568b2a2e40a7ad6ccc65ce942556d49429cc667  glibc-2.44.tar.xz' | sha256sum -c
-tar -xf glibc-2.44.tar.xz
-patch --batch --fuzz=0 -p1 -d glibc-2.44 < patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch
+git clone https://sourceware.org/git/glibc.git
+git -C glibc checkout 7fd45ac385265c8dab12d562c43fcd32709c7b21
+git -C glibc apply --whitespace=error "$PWD"/patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch
 mkdir build
-(cd build && ../glibc-2.44/configure --prefix=/usr --disable-werror CC=gcc-15 CFLAGS="-O2 -g -U_FORTIFY_SOURCE")
+(cd build && ../glibc/configure --prefix=/usr --disable-werror CC=gcc-15 CFLAGS="-O2 -g -U_FORTIFY_SOURCE")
 make -C build -j8
 TIMEOUTFACTOR=4 make -C build -j6 subdirs=malloc check
 bash tests/run.sh build
@@ -113,4 +115,4 @@ env -i build/elf/ld.so --inhibit-cache --library-path build build/seccomp cached
 env -i GLIBC_TUNABLES=glibc.malloc.tcache_count=0 build/elf/ld.so --inhibit-cache --library-path build build/seccomp disabled
 ```
 
-For a Git checkout at the release tag, apply the patch with `git am`.
+The external tests check for version `2.44.9000`. The patch can also be applied with `git am`.

@@ -1,6 +1,6 @@
-From b49a4759f8db3f9aaf2baea87faf06041090cf6f Mon Sep 17 00:00:00 2001
+From a0ab3e086e31638ea859b40dda4755e92176ff46 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Tue, 29 Dec 2026 12:00:00 +0900
+Date: Tue, 29 Dec 2026 17:17:30 +0900
 Subject: [PATCH] malloc: Use a random per-tcache mask for Safe-Linking
 
 Safe-Linking encodes each tcache link with the address of the link
@@ -22,7 +22,7 @@ tcache_key.  tcache_init can run under an arena lock, so stop after
 eight attempts and flip every other bit of the last sample.
 
 Loading the mask makes the four-slot loop of bench-malloc-tcache about
-10% slower for small bins and 5% slower for large bins on Raptor Cove.
+10% slower for small bins and 7% slower for large bins on Raptor Cove.
 
 Add tst-tcache-link-mask to check the stored links.
 ---
@@ -33,7 +33,7 @@ Add tst-tcache-link-mask to check the stored links.
  create mode 100644 malloc/tst-tcache-link-mask.c
 
 diff --git a/malloc/Makefile b/malloc/Makefile
-index 72aa77a..fcc0f05 100644
+index 7b704f51..8a46d184 100644
 --- a/malloc/Makefile
 +++ b/malloc/Makefile
 @@ -68,6 +68,7 @@ tests := \
@@ -61,10 +61,10 @@ index 72aa77a..fcc0f05 100644
  
  tests-mcheck = $(filter-out $(tests-exclude-mcheck) $(tests-static), $(tests))
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 8fe8b18..c3b7e1e 100644
+index 73de627a..e3c01f0a 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
-@@ -314,17 +314,15 @@ verify (PTRDIFF_MAX <= SIZE_MAX / 2);
+@@ -328,17 +328,15 @@ verify (MALLOC_USER_SIZE_ALIGNMENT <= MALLOC_ALIGNMENT);
  #endif
  
  /* Safe-Linking:
@@ -91,7 +91,7 @@ index 8fe8b18..c3b7e1e 100644
  
  /*
    The REALLOC_ZERO_BYTES_FREES macro controls the behavior of realloc (p, 0)
-@@ -2716,13 +2714,19 @@ typedef struct tcache_entry
+@@ -2609,13 +2607,19 @@ typedef struct tcache_entry
     overall size low is mildly important.  The 'entries' field is linked list of
     free blocks, while 'num_slots' contains the number of free blocks that can
     be added.  Each bin may allow a different maximum number of free blocks,
@@ -112,7 +112,7 @@ index 8fe8b18..c3b7e1e 100644
  static const union
  {
    struct tcache_perthread_struct inactive;
-@@ -2830,13 +2834,13 @@ tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
+@@ -2723,13 +2727,13 @@ tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
  
    if (!mangled)
      {
@@ -129,7 +129,7 @@ index 8fe8b18..c3b7e1e 100644
      }
    --(tcache->num_slots[tc_idx]);
  }
-@@ -2851,15 +2855,15 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
+@@ -2744,15 +2748,15 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
    if (!mangled)
      e = *ep;
    else
@@ -148,7 +148,7 @@ index 8fe8b18..c3b7e1e 100644
  
    ++(tcache->num_slots[tc_idx]);
    e->key = 0;
-@@ -2885,11 +2889,11 @@ tcache_location_large (size_t nb, size_t tc_idx,
+@@ -2778,11 +2782,11 @@ tcache_location_large (size_t nb, size_t tc_idx,
  {
    tcache_entry **tep = &(tcache->entries[tc_idx]);
    tcache_entry *te = *tep;
@@ -162,7 +162,7 @@ index 8fe8b18..c3b7e1e 100644
        *mangled = true;
      }
  
-@@ -2916,7 +2920,7 @@ tcache_get_large (size_t tc_idx, size_t nb)
+@@ -2809,7 +2813,7 @@ tcache_get_large (size_t tc_idx, size_t nb)
    tcache_entry *te;
    entry = tcache_location_large (nb, tc_idx, &mangled, &te);
  
@@ -171,7 +171,7 @@ index 8fe8b18..c3b7e1e 100644
      return NULL;
  
    return tcache_get_n (tc_idx, entry, mangled);
-@@ -2939,17 +2943,17 @@ tcache_get_align (size_t nb, size_t alignment)
+@@ -2832,17 +2836,17 @@ tcache_get_align (size_t nb, size_t alignment)
        bool mangled = false;
        size_t csize = 0;
  
@@ -192,7 +192,7 @@ index 8fe8b18..c3b7e1e 100644
  	  && csize == nb
  	  && PTR_IS_ALIGNED (te, alignment))
  	return tcache_get_n (tc_idx, tep, mangled);
-@@ -2968,8 +2972,8 @@ tcache_double_free_verify (tcache_entry *e)
+@@ -2861,8 +2865,8 @@ tcache_double_free_verify (tcache_entry *e)
        size_t cnt = 0;
        LIBC_PROBE (memory_tcache_double_free, 2, e, tc_idx);
        for (tmp = tcache->entries[tc_idx];
@@ -203,7 +203,7 @@ index 8fe8b18..c3b7e1e 100644
  	{
  	  if (cnt >= mp_.tcache_count)
  	    malloc_printerr ("free(): too many chunks detected in tcache");
-@@ -3003,13 +3007,13 @@ tcache_thread_shutdown (void)
+@@ -2896,13 +2900,13 @@ tcache_thread_shutdown (void)
       heap for coalescing.  */
    for (i = 0; i < TCACHE_MAX_BINS; ++i)
      {
@@ -219,7 +219,7 @@ index 8fe8b18..c3b7e1e 100644
  	  e->key = 0;
  	  p = mem2chunk (e);
  	  _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
-@@ -3020,6 +3024,32 @@ tcache_thread_shutdown (void)
+@@ -2913,6 +2917,32 @@ tcache_thread_shutdown (void)
    _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
  }
  
@@ -252,7 +252,7 @@ index 8fe8b18..c3b7e1e 100644
  /* Initialize tcache.  In the rare case there isn't any memory available,
     later calls will retry initialization.  */
  static void
-@@ -3045,8 +3075,12 @@ tcache_init (mstate av)
+@@ -2938,8 +2968,12 @@ tcache_init (mstate av)
    else
      {
        memset (tcache, 0, bytes);
@@ -266,7 +266,7 @@ index 8fe8b18..c3b7e1e 100644
      }
  }
  
-@@ -3108,7 +3142,7 @@ __libc_malloc (size_t bytes)
+@@ -3001,7 +3035,7 @@ __libc_malloc (size_t bytes)
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
          {
@@ -275,18 +275,18 @@ index 8fe8b18..c3b7e1e 100644
  	    return tcache_get (tc_idx);
  	}
        else
-@@ -3530,7 +3564,7 @@ __libc_calloc (size_t n, size_t elem_size)
+@@ -3422,7 +3456,7 @@ __libc_calloc (size_t n, size_t elem_size)
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
  	{
 -	  if (tcache->entries[tc_idx] != NULL)
 +	  if (tcache->entries[tc_idx] != TCACHE_END (tcache))
  	    return clear_memory (tcache_get (tc_idx), tidx2usize (tc_idx));
- 	}
-       else
+ 
+ 	  return __libc_calloc_small (chunksize2usable (nb));
 diff --git a/malloc/tst-tcache-link-mask.c b/malloc/tst-tcache-link-mask.c
 new file mode 100644
-index 0000000..2ab11a7
+index 00000000..2ab11a78
 --- /dev/null
 +++ b/malloc/tst-tcache-link-mask.c
 @@ -0,0 +1,68 @@

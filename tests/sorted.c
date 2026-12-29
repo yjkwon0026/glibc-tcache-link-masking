@@ -1,4 +1,4 @@
-/* Untimed regression test for glibc 2.44 large-bin insertion and reuse.
+/* Untimed regression test for large-bin insertion and reuse.
    Run one bin per fresh process with tcache_count >= 6 and a raised limit.  */
 #include <assert.h>
 #include <gnu/libc-version.h>
@@ -10,7 +10,7 @@
 int
 main (int argc, char **argv)
 {
-  assert (argc == 2 && strcmp (gnu_get_libc_version (), "2.44") == 0);
+  assert (argc == 2 && strcmp (gnu_get_libc_version (), "2.44.9000") == 0);
   unsigned int shift = atoi (argv[1]);
   assert (shift >= 10 && shift <= 21);
   assert (mallopt (M_MMAP_THRESHOLD, 8 * 1024 * 1024));

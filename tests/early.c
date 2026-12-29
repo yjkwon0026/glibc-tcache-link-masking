@@ -27,7 +27,7 @@ check_calls (void *(*alloc) (size_t), void *(*zero) (size_t, size_t),
 static void
 before (int argc, char **argv, char **env)
 {
-  assert (stage == 0 && strcmp (gnu_get_libc_version (), "2.44") == 0);
+  assert (stage == 0 && strcmp (gnu_get_libc_version (), "2.44.9000") == 0);
   check_calls (malloc, calloc, aligned_alloc, free);
   stage++;
 }
@@ -54,7 +54,7 @@ main (int argc, char **argv)
   void *h = dlmopen (LM_ID_NEWLM, argv[1], RTLD_NOW | RTLD_LOCAL);
   assert (h);
   __typeof__ (&gnu_get_libc_version) version = dlsym (h, "gnu_get_libc_version");
-  assert (version && strcmp (version (), "2.44") == 0);
+  assert (version && strcmp (version (), "2.44.9000") == 0);
   check_calls (dlsym (h, "malloc"), dlsym (h, "calloc"),
                dlsym (h, "aligned_alloc"), dlsym (h, "free"));
   assert (dlclose (h) == 0);

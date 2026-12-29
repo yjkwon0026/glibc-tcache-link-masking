@@ -7,7 +7,7 @@
 int
 main (int argc, char **argv)
 {
-  assert (argc == 2 && strcmp (gnu_get_libc_version (), "2.44") == 0);
+  assert (argc == 2 && strcmp (gnu_get_libc_version (), "2.44.9000") == 0);
   void *p = malloc (64);
   assert (p != NULL);
   free (p);

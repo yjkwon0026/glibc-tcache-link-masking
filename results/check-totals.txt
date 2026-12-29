@@ -1,12 +1,16 @@
-glibc 2.44 on Linux x86-64 and i686
+glibc master 7fd45ac385265c8dab12d562c43fcd32709c7b21 (2.44.9000)
+on Linux x86-64 and i686
 TIMEOUTFACTOR=4 make -j9 subdirs=malloc check run-built-tests=yes
 
-ABI       PASS    UNSUPPORTED    FAIL
-x86-64     324             43       0
-i686       321             43       0
+Build              PASS    UNSUPPORTED    FAIL
+x86-64 stock        321             42       0
+x86-64 patched      326             43       0
+i686 patched        321             43       0
 
-The x86-64 run includes seven top-level checks. The malloc subdirectory
-reported 317 passes and 43 unsupported HugeTLB tests (malloc-check.sum).
+The x86-64 runs include eight top-level checks. The malloc subdirectory
+of the patched build reported 318 passes and 43 unsupported HugeTLB tests
+(malloc-check.sum). The six results missing from stock are the variants of
+the new test tst-tcache-link-mask.
 
 The i686 run (-m32 -march=i686) includes five top-level checks. The
 malloc subdirectory reported 316 passes and 43 unsupported HugeTLB tests

@@ -67,7 +67,7 @@ worker (void *p)
 int
 main (void)
 {
-  assert (strcmp (gnu_get_libc_version (), "2.44") == 0);
+  assert (strcmp (gnu_get_libc_version (), "2.44.9000") == 0);
   exercise ();
   for (int batch = 0; batch < 4; ++batch)
     {

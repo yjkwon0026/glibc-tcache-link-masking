@@ -1,4 +1,4 @@
-/* Terminal-link and unaligned-link checks for the per-tcache mask on glibc 2.44.
+/* Terminal-link and unaligned-link checks for the per-tcache mask on glibc master.
    Verifies that the last link of every list is stored as zero and that
    malloc, calloc and thread exit abort on an unaligned link in a small bin.
    Walks through large bins do not check alignment, as in stock glibc.  */
@@ -178,7 +178,7 @@ expect_pass (const char *name, void (*fn) (void))
 int
 main (void)
 {
-  assert (strcmp (gnu_get_libc_version (), "2.44") == 0);
+  assert (strcmp (gnu_get_libc_version (), "2.44.9000") == 0);
   expect_pass ("normal_sanity", case_normal_sanity);
   expect_pass ("terminal_zero", case_terminal_zero);
   expect_abort ("small_malloc", corrupt_small_malloc);
