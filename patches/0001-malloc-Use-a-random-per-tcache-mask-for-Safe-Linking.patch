@@ -1,4 +1,4 @@
-From a0ab3e086e31638ea859b40dda4755e92176ff46 Mon Sep 17 00:00:00 2001
+From 393a9ab1794fab9323754c7f495007aca2220168 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
 Date: Tue, 29 Dec 2026 17:17:30 +0900
 Subject: [PATCH] malloc: Use a random per-tcache mask for Safe-Linking
@@ -19,10 +19,13 @@ mask and heads are all zero.
 
 Require 8 to 24 set bits in the mask, similar to the check for
 tcache_key.  tcache_init can run under an arena lock, so stop after
-eight attempts and flip every other bit of the last sample.
+eight attempts and flip every other bit of the last sample.  The samples
+come from random_bits, which reads the clock, so the mask can be
+predictable.
 
 Loading the mask makes the four-slot loop of bench-malloc-tcache about
 10% slower for small bins and 7% slower for large bins on Raptor Cove.
+Batches of 25 in bench-malloc-simple take up to 5% longer.
 
 Add tst-tcache-link-mask to check the stored links.
 ---

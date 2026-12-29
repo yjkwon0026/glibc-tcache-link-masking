@@ -2,7 +2,7 @@
 
 This [patch](patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch) replaces the position-dependent encoding of tcache links with a random 32-bit mask per cache. The mask also ends each list in place of NULL. It changes 96 lines of `malloc.c` (65 added, 31 removed), adds the glibc test `malloc/tst-tcache-link-mask` and targets glibc master at `7fd45ac385265c8dab12d562c43fcd32709c7b21` (2.44.9000). All results below compare patched and stock builds of that commit.
 
-[Build and test](#build-and-test) · [Performance](#performance) · [Summary CSV](results/benchmarks.csv) · [Matched observations](results/paired-times.csv)
+[Build and test](#build-and-test) · [Performance](#performance) · [Summary CSV](results/benchmarks.csv) · [Matched observations](results/paired-times.csv) · [Function cycles](results/function-cycles.csv)
 
 ## Threat model
 
@@ -38,6 +38,11 @@ Let `A` be the address of the link field, `D` its signed offset to the successor
 - Thread exit drains the cache with its saved mask. The mask stays in the freed cache structure, which the threat model places out of reach.
 - On x86-64, `tcache_perthread_struct` grows from 760 to 768 bytes. `.rodata` grows by 32 bytes, and `.data.rel.ro`, `.relr.dyn` and thread-local storage keep their sizes.
 
+## Alternatives considered
+
+- **Encoded bin heads.** Masking the heads as well and storing NULL as zero removes the end marker and simplifies the list walks. Stored links are identical, so disclosure does not change. Batches of 25 at 1 KiB took 2.6% to 9.7% longer than with this patch (36 pairs, same commit and host), so heads stay plain.
+- **The tcache address as the mask.** This would avoid the mask load. With a known distance between the tcache and a chunk, both operands of the encoding would again depend on one unknown address, as in stock.
+
 ## Performance
 
 Each percentage is the median of `100 × (patched / stock − 1)` in time per iteration over 36 matched blocks. Negative values mean faster. `Faster` counts the blocks in which the patched library was faster.
@@ -68,11 +73,22 @@ Driver names refer to `bench-malloc-tcache`, `bench-malloc-simple` and `bench-ma
 
 **One-slot loop.** The small-bin one-slot result on P cores is not stable. Its median was about −1.8% in the first two runs and positive in the third (+3.2% at 64 B and +7.4% at 1 KiB).
 
+**Batches of 25.** `simple` batches of 25 in the main arena are up to 5% slower. The largest changes occur after a thread has been created, at +4.84% for 64 B and +3.75% for 1 KiB.
+
+**Cycles inside `malloc` and `free`.** These are user cycles per iteration of `bench-malloc-thread`, sampled with `perf` in separate runs. Changes are medians of paired ratios.
+
+| Workers | Function | Stock | Patched | Change | Fewer cycles |
+| ---: | :--- | ---: | ---: | ---: | ---: |
+| 1 (P cores) | `malloc` | 12.50 | 12.89 | +3.42% | 5/36 |
+| 1 (P cores) | `free` | 10.50 | 10.46 | −0.34% | 22/36 |
+| 1 (P cores) | Both | 23.04 | 23.32 | +0.96% | 6/36 |
+| 16 (all cores) | Both | 30.26 | 30.33 | −0.14% | 4/8 |
+
 ### Dataset and host details
 
 [Summary CSV](results/benchmarks.csv) reports all 35 metrics with faster counts and observed ranges. [Matched observations](results/paired-times.csv) contain all 1,260 pairs from three runs (`x1`, `x2`, `x3`) of 12 balanced blocks each. All pairs of the three runs are included. A few launches were disturbed, and single pairs differ by up to 23%. They are kept, and the medians are robust to them.
 
-Measurements used the three unmodified drivers of the same master commit on one Core i5-13600K with Linux 7.0.0-56-generic, the `powersave` governor, GCC 15.2.0 and GNU ld 2.46. Each process used the loader and `libm` of the stock build, and the runner verified the resolved `libc.so.6` digest before timing. Single-worker runs executed six concurrent blocks pinned to CPUs `0,2,4,6,8,10` (P) or `12–17` (E). 16-worker runs ran one process at a time across CPUs `0–19`. Results describe this configuration only.
+Measurements used the three unmodified drivers of the same master commit on one Core i5-13600K with Linux 7.0.0-56-generic, the `powersave` governor, GCC 15.2.0 and GNU ld 2.46. Each process used the loader and `libm` of the stock build, and the runner verified the resolved `libc.so.6` digest before timing. Single-worker runs executed six concurrent blocks pinned to CPUs `0,2,4,6,8,10` (P) or `12–17` (E). 16-worker runs ran one process at a time across CPUs `0–19`. Results describe this configuration only. No other CPU was measured, and the patch was not built or tested on AArch64.
 
 ## Validation
 
