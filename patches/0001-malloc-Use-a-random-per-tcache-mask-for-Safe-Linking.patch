@@ -1,4 +1,4 @@
-From d07d0c27f9704d2f2b9a4e758c52f21b6b47e922 Mon Sep 17 00:00:00 2001
+From b49a4759f8db3f9aaf2baea87faf06041090cf6f Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
 Date: Tue, 29 Dec 2026 12:00:00 +0900
 Subject: [PATCH] malloc: Use a random per-tcache mask for Safe-Linking
@@ -22,17 +22,14 @@ tcache_key.  tcache_init can run under an arena lock, so stop after
 eight attempts and flip every other bit of the last sample.
 
 Loading the mask makes the four-slot loop of bench-malloc-tcache about
-10% slower on Raptor Cove.  Reading the head in malloc through one base
-register, as tcache_put does when it stores the head, reduces this to
-about 3%, or up to 9% at some code addresses.  tcache_first uses a
-volatile read because GCC otherwise folds the index into the load.
+10% slower for small bins and 5% slower for large bins on Raptor Cove.
 
 Add tst-tcache-link-mask to check the stored links.
 ---
- malloc/Makefile               |   3 +
- malloc/malloc.c               | 127 ++++++++++++++++++++++++----------
- malloc/tst-tcache-link-mask.c |  68 ++++++++++++++++++
- 3 files changed, 160 insertions(+), 38 deletions(-)
+ malloc/Makefile               |  3 ++
+ malloc/malloc.c               | 96 ++++++++++++++++++++++++-----------
+ malloc/tst-tcache-link-mask.c | 68 +++++++++++++++++++++++++
+ 3 files changed, 136 insertions(+), 31 deletions(-)
  create mode 100644 malloc/tst-tcache-link-mask.c
 
 diff --git a/malloc/Makefile b/malloc/Makefile
@@ -64,7 +61,7 @@ index 72aa77a..fcc0f05 100644
  
  tests-mcheck = $(filter-out $(tests-exclude-mcheck) $(tests-static), $(tests))
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 8fe8b18..98771f4 100644
+index 8fe8b18..c3b7e1e 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
 @@ -314,17 +314,15 @@ verify (PTRDIFF_MAX <= SIZE_MAX / 2);
@@ -151,41 +148,7 @@ index 8fe8b18..98771f4 100644
  
    ++(tcache->num_slots[tc_idx]);
    e->key = 0;
-@@ -2869,14 +2873,29 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
- static __always_inline void
- tcache_put (mchunkptr chunk, size_t tc_idx)
- {
--  tcache_put_n (chunk, tc_idx, &tcache->entries[tc_idx], false);
-+  tcache_put_n (chunk, tc_idx, tcache->entries + tc_idx, false);
-+}
-+
-+/* Return the first entry of a bin.  The volatile read keeps GCC from
-+   folding the index into the load, which delays the forwarding of a head
-+   that was just stored on some x86 cores.  */
-+static __always_inline tcache_entry *
-+tcache_first (size_t tc_idx)
-+{
-+  return *(tcache_entry *volatile *) (tcache->entries + tc_idx);
- }
- 
--/* Like the above, but removes from the head of the list.  */
-+/* Like the above, but removes E, the head of the list.  */
- static __always_inline void *
--tcache_get (size_t tc_idx)
-+tcache_get (size_t tc_idx, tcache_entry *e)
- {
--  return tcache_get_n (tc_idx, &tcache->entries[tc_idx], false);
-+  if (__glibc_unlikely (misaligned_mem (e)))
-+    malloc_printerr ("malloc(): unaligned tcache chunk detected");
-+
-+  tcache->entries[tc_idx] = REVEAL_PTR (tcache, e->next);
-+  ++(tcache->num_slots[tc_idx]);
-+  e->key = 0;
-+  return (void *) e;
- }
- 
- static __always_inline tcache_entry **
-@@ -2885,11 +2904,11 @@ tcache_location_large (size_t nb, size_t tc_idx,
+@@ -2885,11 +2889,11 @@ tcache_location_large (size_t nb, size_t tc_idx,
  {
    tcache_entry **tep = &(tcache->entries[tc_idx]);
    tcache_entry *te = *tep;
@@ -199,7 +162,7 @@ index 8fe8b18..98771f4 100644
        *mangled = true;
      }
  
-@@ -2916,7 +2935,7 @@ tcache_get_large (size_t tc_idx, size_t nb)
+@@ -2916,7 +2920,7 @@ tcache_get_large (size_t tc_idx, size_t nb)
    tcache_entry *te;
    entry = tcache_location_large (nb, tc_idx, &mangled, &te);
  
@@ -208,7 +171,7 @@ index 8fe8b18..98771f4 100644
      return NULL;
  
    return tcache_get_n (tc_idx, entry, mangled);
-@@ -2939,17 +2958,17 @@ tcache_get_align (size_t nb, size_t alignment)
+@@ -2939,17 +2943,17 @@ tcache_get_align (size_t nb, size_t alignment)
        bool mangled = false;
        size_t csize = 0;
  
@@ -229,7 +192,7 @@ index 8fe8b18..98771f4 100644
  	  && csize == nb
  	  && PTR_IS_ALIGNED (te, alignment))
  	return tcache_get_n (tc_idx, tep, mangled);
-@@ -2968,8 +2987,8 @@ tcache_double_free_verify (tcache_entry *e)
+@@ -2968,8 +2972,8 @@ tcache_double_free_verify (tcache_entry *e)
        size_t cnt = 0;
        LIBC_PROBE (memory_tcache_double_free, 2, e, tc_idx);
        for (tmp = tcache->entries[tc_idx];
@@ -240,7 +203,7 @@ index 8fe8b18..98771f4 100644
  	{
  	  if (cnt >= mp_.tcache_count)
  	    malloc_printerr ("free(): too many chunks detected in tcache");
-@@ -3003,13 +3022,13 @@ tcache_thread_shutdown (void)
+@@ -3003,13 +3007,13 @@ tcache_thread_shutdown (void)
       heap for coalescing.  */
    for (i = 0; i < TCACHE_MAX_BINS; ++i)
      {
@@ -256,7 +219,7 @@ index 8fe8b18..98771f4 100644
  	  e->key = 0;
  	  p = mem2chunk (e);
  	  _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
-@@ -3020,6 +3039,32 @@ tcache_thread_shutdown (void)
+@@ -3020,6 +3024,32 @@ tcache_thread_shutdown (void)
    _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
  }
  
@@ -289,11 +252,10 @@ index 8fe8b18..98771f4 100644
  /* Initialize tcache.  In the rare case there isn't any memory available,
     later calls will retry initialization.  */
  static void
-@@ -3044,9 +3089,12 @@ tcache_init (mstate av)
-     }
+@@ -3045,8 +3075,12 @@ tcache_init (mstate av)
    else
      {
--      memset (tcache, 0, bytes);
+       memset (tcache, 0, bytes);
 +      tcache->link_mask = tcache_link_mask ();
        for (int i = 0; i < TCACHE_MAX_BINS; i++)
 -	tcache->num_slots[i] = mp_.tcache_count;
@@ -304,31 +266,24 @@ index 8fe8b18..98771f4 100644
      }
  }
  
-@@ -3108,8 +3156,9 @@ __libc_malloc (size_t bytes)
+@@ -3108,7 +3142,7 @@ __libc_malloc (size_t bytes)
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
          {
 -	  if (tcache->entries[tc_idx] != NULL)
--	    return tcache_get (tc_idx);
-+	  tcache_entry *e = tcache_first (tc_idx);
-+	  if (e != TCACHE_END (tcache))
-+	    return tcache_get (tc_idx, e);
++	  if (tcache->entries[tc_idx] != TCACHE_END (tcache))
+ 	    return tcache_get (tc_idx);
  	}
        else
-         {
-@@ -3530,8 +3579,10 @@ __libc_calloc (size_t n, size_t elem_size)
+@@ -3530,7 +3564,7 @@ __libc_calloc (size_t n, size_t elem_size)
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
  	{
 -	  if (tcache->entries[tc_idx] != NULL)
--	    return clear_memory (tcache_get (tc_idx), tidx2usize (tc_idx));
-+	  tcache_entry *e = tcache_first (tc_idx);
-+	  if (e != TCACHE_END (tcache))
-+	    return clear_memory (tcache_get (tc_idx, e),
-+				 tidx2usize (tc_idx));
++	  if (tcache->entries[tc_idx] != TCACHE_END (tcache))
+ 	    return clear_memory (tcache_get (tc_idx), tidx2usize (tc_idx));
  	}
        else
- 	{
 diff --git a/malloc/tst-tcache-link-mask.c b/malloc/tst-tcache-link-mask.c
 new file mode 100644
 index 0000000..2ab11a7
