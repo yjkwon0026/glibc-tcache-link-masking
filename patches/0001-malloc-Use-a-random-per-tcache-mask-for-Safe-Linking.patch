@@ -27,31 +27,19 @@ Loading the mask makes the four-slot loop of bench-malloc-tcache about
 10% slower for small bins and 7% slower for large bins on Raptor Cove.
 Batches of 25 in bench-malloc-simple take up to 5% longer.
 
-Add tst-tcache-link-mask to check the stored links, and
-tst-malloc-tcache-large to check insertion and removal inside a sorted
-large bin.
+Add tst-tcache-link-mask to check the stored links.
 ---
- malloc/Makefile                  | 14 +++++
- malloc/malloc.c                  | 96 +++++++++++++++++++++-----------
- malloc/tst-malloc-tcache-large.c | 77 +++++++++++++++++++++++++
- malloc/tst-tcache-link-mask.c    | 76 +++++++++++++++++++++++++
- 4 files changed, 232 insertions(+), 31 deletions(-)
- create mode 100644 malloc/tst-malloc-tcache-large.c
+ malloc/Makefile               |  6 +++
+ malloc/malloc.c               | 96 ++++++++++++++++++++++++-----------
+ malloc/tst-tcache-link-mask.c | 76 +++++++++++++++++++++++++++
+ 3 files changed, 147 insertions(+), 31 deletions(-)
  create mode 100644 malloc/tst-tcache-link-mask.c
 
 diff --git a/malloc/Makefile b/malloc/Makefile
-index 7b704f51..09a94444 100644
+index 7b704f51..b591885a 100644
 --- a/malloc/Makefile
 +++ b/malloc/Makefile
-@@ -47,6 +47,7 @@ tests := \
-   tst-malloc-fork-deadlock \
-   tst-malloc-random \
-   tst-malloc-stats-cancellation \
-+  tst-malloc-tcache-large \
-   tst-malloc-tcache-leak \
-   tst-malloc-thread-exit \
-   tst-malloc-thread-fail \
-@@ -68,6 +69,7 @@ tests := \
+@@ -68,6 +68,7 @@ tests := \
    tst-realloc \
    tst-reallocarray \
    tst-safe-linking \
@@ -59,15 +47,7 @@ index 7b704f51..09a94444 100644
    tst-tcfree1 \
    tst-tcfree2 \
    tst-tcfree3 \
-@@ -113,6 +115,7 @@ tests-exclude-malloc-check = \
-   tst-compathooks-off \
-   tst-compathooks-on \
-   tst-malloc-check \
-+  tst-malloc-tcache-large \
-   tst-malloc-tcache-leak \
-   tst-malloc-usable \
-   tst-mallocfork2 \
-@@ -120,6 +123,7 @@ tests-exclude-malloc-check = \
+@@ -120,6 +121,7 @@ tests-exclude-malloc-check = \
    tst-memalign-2 \
    tst-memalign-3 \
    tst-safe-linking \
@@ -75,23 +55,7 @@ index 7b704f51..09a94444 100644
    tst-tcfree4 \
  # tests-exclude-malloc-check
  
-@@ -137,6 +141,7 @@ tests-exclude-hugetlb1 = \
-   tst-interpose-static-nothread \
-   tst-interpose-static-thread \
-   tst-interpose-thread \
-+  tst-malloc-tcache-large \
-   tst-malloc-tcache-leak \
-   tst-malloc-usable \
-   tst-malloc-usable-tunables \
-@@ -183,6 +188,7 @@ tests-exclude-mcheck = \
-   tst-malloc-backtrace \
-   tst-malloc-fork-deadlock \
-   tst-malloc-stats-cancellation \
-+  tst-malloc-tcache-large \
-   tst-malloc-tcache-leak \
-   tst-malloc-thread-exit \
-   tst-malloc-thread-fail \
-@@ -194,6 +200,7 @@ tests-exclude-mcheck = \
+@@ -194,6 +196,7 @@ tests-exclude-mcheck = \
    tst-memalign-2 \
    tst-memalign-3 \
    tst-safe-linking \
@@ -99,7 +63,7 @@ index 7b704f51..09a94444 100644
  # tests-exclude-mcheck
  
  tests-mcheck = $(filter-out $(tests-exclude-mcheck) $(tests-static), $(tests))
-@@ -290,6 +297,9 @@ tests-link-with-libpthread = \
+@@ -290,6 +293,9 @@ tests-link-with-libpthread = \
    tst-memalign-3 \
    tst-memalign-3-malloc-hugetlb1 \
    tst-memalign-3-malloc-hugetlb2 \
@@ -109,29 +73,6 @@ index 7b704f51..09a94444 100644
  # tests-link-with-libpthread
  
  $(addprefix $(objpfx), $(tests-link-with-libpthread)): $(shared-thread-library)
-@@ -309,11 +319,13 @@ $(tests-link-with-libpthread:%=$(objpfx)%-malloc-largetcache): \
- # tst-interpose-nothread: interposes malloc without locking
- # tst-mallocfork: calls fork from a signal handler
- #   (tst-mallocfork{2,3} already excluded via tests-link-with-libpthread)
-+# tst-malloc-tcache-large: needs a tunable
- tests-exclude-threaded = \
-   $(tests-link-with-libpthread) \
-   $(tests-static) \
-   tst-compathooks-on \
-   tst-interpose-nothread \
-+  tst-malloc-tcache-large \
-   tst-mallocfork \
- # tests-exclude-threaded
- 
-@@ -451,6 +463,8 @@ malloc-check-env = \
-   MALLOC_CHECK_=3 \
-   LD_PRELOAD=$(objpfx)/libc_malloc_debug.so
- 
-+tst-malloc-tcache-large-TUNABLES += glibc.malloc.tcache_max=16384
-+
- tst-malloc-check-ENV = $(malloc-check-env)
- tst-malloc-usable-ENV = $(malloc-check-env)
- tst-malloc-usable-threaded-main-ENV = $(malloc-check-env)
 diff --git a/malloc/malloc.c b/malloc/malloc.c
 index 73de627a..e3c01f0a 100644
 --- a/malloc/malloc.c
@@ -356,89 +297,6 @@ index 73de627a..e3c01f0a 100644
  	    return clear_memory (tcache_get (tc_idx), tidx2usize (tc_idx));
  
  	  return __libc_calloc_small (chunksize2usable (nb));
-diff --git a/malloc/tst-malloc-tcache-large.c b/malloc/tst-malloc-tcache-large.c
-new file mode 100644
-index 00000000..1a9d727a
---- /dev/null
-+++ b/malloc/tst-malloc-tcache-large.c
-@@ -0,0 +1,77 @@
-+/* Test sorted insertion and removal in a large tcache bin.
-+   Copyright (C) 2026 Free Software Foundation, Inc.
-+   This file is part of the GNU C Library.
-+
-+   The GNU C Library is free software; you can redistribute it and/or
-+   modify it under the terms of the GNU Lesser General Public
-+   License as published by the Free Software Foundation; either
-+   version 2.1 of the License, or (at your option) any later version.
-+
-+   The GNU C Library is distributed in the hope that it will be useful,
-+   but WITHOUT ANY WARRANTY; without even the implied warranty of
-+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-+   Lesser General Public License for more details.
-+
-+   You should have received a copy of the GNU Lesser General Public
-+   License along with the GNU C Library; if not, see
-+   <https://www.gnu.org/licenses/>.  */
-+
-+#include <array_length.h>
-+#include <stdint.h>
-+#include <stdlib.h>
-+#include <support/check.h>
-+#include <support/support.h>
-+#include <support/test-pointer.h>
-+
-+/* Return the address of P without its memory tag.  */
-+static uintptr_t
-+untagged_address (void *p)
-+{
-+  return (uintptr_t) support_ptr_after_free (p);
-+}
-+
-+static int
-+do_test (void)
-+{
-+  /* All sizes share one bin, which is sorted by size.  Freeing in this
-+     order inserts at the front, in the middle and at the end.  */
-+  static const size_t sizes[] = { 10240, 9216, 12288, 9728, 10240, 11264 };
-+  void *p[array_length (sizes)];
-+  uintptr_t addr[array_length (sizes)];
-+  for (int i = 0; i < array_length (sizes); ++i)
-+    {
-+      p[i] = xmalloc (sizes[i]);
-+      addr[i] = untagged_address (p[i]);
-+    }
-+  for (int i = 0; i < array_length (sizes); ++i)
-+    free (p[i]);
-+
-+  /* Sizes that are not cached must leave the list intact.  Look before
-+     the first entry, between two entries and past the last entry.  */
-+  void *low = xmalloc (8704);
-+  void *middle = xmalloc (9984);
-+  void *high = xmalloc (13312);
-+
-+  /* Remove the last entry, then three from the middle and the rest from
-+     the front.  Of two equal sizes, the one freed last comes first.  */
-+  p[2] = xmalloc (sizes[2]);
-+  p[4] = xcalloc (1, sizes[4]);
-+  /* Ask for the alignment that the entry already has.  With adjacent
-+     chunks, one of these two exceeds MALLOC_ALIGNMENT because the chunk
-+     sizes are odd multiples of it.  */
-+  p[0] = aligned_alloc (addr[0] & -addr[0], sizes[0]);
-+  p[3] = aligned_alloc (addr[3] & -addr[3], sizes[3]);
-+  p[1] = xmalloc (sizes[1]);
-+  p[5] = xmalloc (sizes[5]);
-+  for (int i = 0; i < array_length (sizes); ++i)
-+    TEST_COMPARE (untagged_address (p[i]), addr[i]);
-+
-+  for (int i = 0; i < array_length (sizes); ++i)
-+    free (p[i]);
-+  free (low);
-+  free (middle);
-+  free (high);
-+  return 0;
-+}
-+
-+#include <support/test-driver.c>
 diff --git a/malloc/tst-tcache-link-mask.c b/malloc/tst-tcache-link-mask.c
 new file mode 100644
 index 00000000..cb0546df

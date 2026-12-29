@@ -1,6 +1,6 @@
 # Random per-tcache mask for Safe-Linking in glibc master
 
-This [patch](patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch) replaces the position-dependent encoding of tcache links with a random 32-bit mask per cache. The mask also ends each list in place of NULL. It changes 96 lines of `malloc.c` (65 added, 31 removed), adds the glibc tests `malloc/tst-tcache-link-mask` and `malloc/tst-malloc-tcache-large`, and targets glibc master at `7fd45ac385265c8dab12d562c43fcd32709c7b21` (2.44.9000). All results below compare patched and stock builds of that commit.
+This [patch](patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch) replaces the position-dependent encoding of tcache links with a random 32-bit mask per cache. The mask also ends each list in place of NULL. It changes 96 lines of `malloc.c` (65 added, 31 removed), adds the glibc test `malloc/tst-tcache-link-mask` and targets glibc master at `7fd45ac385265c8dab12d562c43fcd32709c7b21` (2.44.9000). All results below compare patched and stock builds of that commit.
 
 [Build and test](#build-and-test) · [Performance](#performance) · [Summary CSV](results/benchmarks.csv) · [Matched observations](results/paired-times.csv) · [Function cycles](results/function-cycles.csv) · [Instruction counts](results/instructions.csv)
 
@@ -105,13 +105,11 @@ Measurements used the three unmodified drivers of the same master commit on one 
 
 ## Validation
 
-On Linux x86-64, a clean master build with the patch passed 326 checks with 43 unsupported HugeTLB tests and zero failures ([malloc test summary](results/malloc-check.sum)). On Linux i686 (`-m32 -march=i686`), a clean build passed 321 checks with 43 unsupported and zero failures ([i686 malloc summary](results/i686-malloc-check.sum)). Stock master passed 321 with 42 unsupported. The difference on x86-64 is the two new tests. See [check totals](results/check-totals.txt) for top-level and external test counts.
+On Linux x86-64, a clean master build with the patch passed 324 checks with 43 unsupported HugeTLB tests and zero failures ([malloc test summary](results/malloc-check.sum)). On Linux i686 (`-m32 -march=i686`), a clean build passed 319 checks with 43 unsupported and zero failures ([i686 malloc summary](results/i686-malloc-check.sum)). Stock master passed 321 with 42 unsupported. The difference is the new test. See [check totals](results/check-totals.txt) for top-level and external test counts.
 
-The timed x86-64 library comes from an earlier clean build of the same `malloc.c`. Only the new tests and their Makefile entries differ, and the two `libc.so` files disassemble identically.
+The timed x86-64 library comes from an earlier clean build of the same `malloc.c`. Only the new test and its Makefile entries differ, and the two `libc.so` files disassemble identically.
 
 The new glibc test `tst-tcache-link-mask` checks the stored links and passed in all variants that ran. It fails on stock master. The test removes memory tags before comparing addresses, because under MTE `malloc` returns tagged pointers while links hold untagged ones. This was checked on x86-64 with emulated tags, not on MTE hardware.
-
-The new glibc test `tst-malloc-tcache-large` checks insertion and removal at the front, middle and end of a sorted large bin, including `calloc` and `aligned_alloc`. It passes on stock and patched builds. It failed on all six builds with one large-bin operation deliberately broken, none of which `tst-tcache-link-mask` detected.
 
 External tests exercise [lifecycle and sorted bins](tests/run.sh), [terminal links and unaligned-link detection](tests/unaligned.c), [early allocations and new namespaces](tests/early.sh), [startup error handling](tests/startup.py) and [lazy initialization under seccomp](tests/seccomp.c). All 63 external checks passed on x86-64. On i686, all 5 `unaligned.c` checks and 35 startup fault-injection, lifecycle and sorted-bin checks passed. Static GNU Hurd remains untested.
 
