@@ -1,0 +1,408 @@
+From d07d0c27f9704d2f2b9a4e758c52f21b6b47e922 Mon Sep 17 00:00:00 2001
+From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
+Date: Tue, 29 Dec 2026 12:00:00 +0900
+Subject: [PATCH] malloc: Use a random per-tcache mask for Safe-Linking
+
+Safe-Linking encodes each tcache link with the address of the link
+itself.  A NULL successor therefore exposes the 4 KiB region of the
+link, and a successor at a known distance ties both operands of the
+encoding to the same unknown address.
+
+Encode links with a random 32-bit mask that is chosen for each tcache
+and does not depend on any address.  On 64-bit targets the upper pointer
+bits stay visible.
+
+Encoding NULL would expose the mask, so end each list with the mask
+itself.  It is odd and thus never equals a chunk address, and the last
+link is stored as zero.  The dummy caches need no change, because their
+mask and heads are all zero.
+
+Require 8 to 24 set bits in the mask, similar to the check for
+tcache_key.  tcache_init can run under an arena lock, so stop after
+eight attempts and flip every other bit of the last sample.
+
+Loading the mask makes the four-slot loop of bench-malloc-tcache about
+10% slower on Raptor Cove.  Reading the head in malloc through one base
+register, as tcache_put does when it stores the head, reduces this to
+about 3%, or up to 9% at some code addresses.  tcache_first uses a
+volatile read because GCC otherwise folds the index into the load.
+
+Add tst-tcache-link-mask to check the stored links.
+---
+ malloc/Makefile               |   3 +
+ malloc/malloc.c               | 127 ++++++++++++++++++++++++----------
+ malloc/tst-tcache-link-mask.c |  68 ++++++++++++++++++
+ 3 files changed, 160 insertions(+), 38 deletions(-)
+ create mode 100644 malloc/tst-tcache-link-mask.c
+
+diff --git a/malloc/Makefile b/malloc/Makefile
+index 72aa77a..fcc0f05 100644
+--- a/malloc/Makefile
++++ b/malloc/Makefile
+@@ -68,6 +68,7 @@ tests := \
+   tst-realloc \
+   tst-reallocarray \
+   tst-safe-linking \
++  tst-tcache-link-mask \
+   tst-tcfree1 \
+   tst-tcfree2 \
+   tst-tcfree3 \
+@@ -120,6 +121,7 @@ tests-exclude-malloc-check = \
+   tst-memalign-2 \
+   tst-memalign-3 \
+   tst-safe-linking \
++  tst-tcache-link-mask \
+   tst-tcfree4 \
+ # tests-exclude-malloc-check
+ 
+@@ -194,6 +196,7 @@ tests-exclude-mcheck = \
+   tst-memalign-2 \
+   tst-memalign-3 \
+   tst-safe-linking \
++  tst-tcache-link-mask \
+ # tests-exclude-mcheck
+ 
+ tests-mcheck = $(filter-out $(tests-exclude-mcheck) $(tests-static), $(tests))
+diff --git a/malloc/malloc.c b/malloc/malloc.c
+index 8fe8b18..98771f4 100644
+--- a/malloc/malloc.c
++++ b/malloc/malloc.c
+@@ -314,17 +314,15 @@ verify (PTRDIFF_MAX <= SIZE_MAX / 2);
+ #endif
+ 
+ /* Safe-Linking:
+-   Use randomness from ASLR (mmap_base) to protect single-linked lists
+-   of TCache.  That is, mask the "next" pointers of the
+-   lists' chunks, and also perform allocation alignment checks on them.
+-   This mechanism reduces the risk of pointer hijacking, as was done with
+-   Safe-Unlinking in the double-linked lists of Small-Bins.
+-   It assumes a minimum page size of 4096 bytes (12 bits).  Systems with
+-   larger pages provide less entropy, although the pointer mangling
+-   still works.  */
+-#define PROTECT_PTR(pos, ptr) \
+-  ((__typeof (ptr)) ((((size_t) pos) >> 12) ^ ((size_t) ptr)))
+-#define REVEAL_PTR(ptr)  PROTECT_PTR (&ptr, ptr)
++   Mask the "next" pointers of the single-linked lists of TCache with a
++   random value chosen for each tcache, and also perform allocation
++   alignment checks on them.  This mechanism reduces the risk of pointer
++   hijacking, as was done with Safe-Unlinking in the double-linked lists
++   of Small-Bins.  The mask does not depend on an address, so a masked
++   pointer does not reveal where it is stored.  */
++#define PROTECT_PTR(cache, ptr) \
++  ((__typeof (ptr)) ((cache)->link_mask ^ (uintptr_t) (ptr)))
++#define REVEAL_PTR(cache, ptr)  PROTECT_PTR (cache, ptr)
+ 
+ /*
+   The REALLOC_ZERO_BYTES_FREES macro controls the behavior of realloc (p, 0)
+@@ -2716,13 +2714,19 @@ typedef struct tcache_entry
+    overall size low is mildly important.  The 'entries' field is linked list of
+    free blocks, while 'num_slots' contains the number of free blocks that can
+    be added.  Each bin may allow a different maximum number of free blocks,
+-   and can be disabled by initializing 'num_slots' to zero.  */
++   and can be disabled by initializing 'num_slots' to zero.
++
++   'link_mask' is odd and also ends each list in place of NULL, so that
++   the last 'next' field is stored as zero and does not reveal it.  */
+ typedef struct tcache_perthread_struct
+ {
+   uint16_t num_slots[TCACHE_MAX_BINS];
+   tcache_entry *entries[TCACHE_MAX_BINS];
++  uint32_t link_mask;
+ } tcache_perthread_struct;
+ 
++#define TCACHE_END(cache) ((tcache_entry *) (uintptr_t) (cache)->link_mask)
++
+ static const union
+ {
+   struct tcache_perthread_struct inactive;
+@@ -2830,13 +2834,13 @@ tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
+ 
+   if (!mangled)
+     {
+-      e->next = PROTECT_PTR (&e->next, *ep);
++      e->next = PROTECT_PTR (tcache, *ep);
+       *ep = e;
+     }
+   else
+     {
+-      e->next = PROTECT_PTR (&e->next, REVEAL_PTR (*ep));
+-      *ep = PROTECT_PTR (ep, e);
++      e->next = *ep;
++      *ep = PROTECT_PTR (tcache, e);
+     }
+   --(tcache->num_slots[tc_idx]);
+ }
+@@ -2851,15 +2855,15 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
+   if (!mangled)
+     e = *ep;
+   else
+-    e = REVEAL_PTR (*ep);
++    e = REVEAL_PTR (tcache, *ep);
+ 
+   if (__glibc_unlikely (misaligned_mem (e)))
+     malloc_printerr ("malloc(): unaligned tcache chunk detected");
+ 
+   if (!mangled)
+-    *ep = REVEAL_PTR (e->next);
++    *ep = REVEAL_PTR (tcache, e->next);
+   else
+-    *ep = PROTECT_PTR (ep, REVEAL_PTR (e->next));
++    *ep = e->next;
+ 
+   ++(tcache->num_slots[tc_idx]);
+   e->key = 0;
+@@ -2869,14 +2873,29 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
+ static __always_inline void
+ tcache_put (mchunkptr chunk, size_t tc_idx)
+ {
+-  tcache_put_n (chunk, tc_idx, &tcache->entries[tc_idx], false);
++  tcache_put_n (chunk, tc_idx, tcache->entries + tc_idx, false);
++}
++
++/* Return the first entry of a bin.  The volatile read keeps GCC from
++   folding the index into the load, which delays the forwarding of a head
++   that was just stored on some x86 cores.  */
++static __always_inline tcache_entry *
++tcache_first (size_t tc_idx)
++{
++  return *(tcache_entry *volatile *) (tcache->entries + tc_idx);
+ }
+ 
+-/* Like the above, but removes from the head of the list.  */
++/* Like the above, but removes E, the head of the list.  */
+ static __always_inline void *
+-tcache_get (size_t tc_idx)
++tcache_get (size_t tc_idx, tcache_entry *e)
+ {
+-  return tcache_get_n (tc_idx, &tcache->entries[tc_idx], false);
++  if (__glibc_unlikely (misaligned_mem (e)))
++    malloc_printerr ("malloc(): unaligned tcache chunk detected");
++
++  tcache->entries[tc_idx] = REVEAL_PTR (tcache, e->next);
++  ++(tcache->num_slots[tc_idx]);
++  e->key = 0;
++  return (void *) e;
+ }
+ 
+ static __always_inline tcache_entry **
+@@ -2885,11 +2904,11 @@ tcache_location_large (size_t nb, size_t tc_idx,
+ {
+   tcache_entry **tep = &(tcache->entries[tc_idx]);
+   tcache_entry *te = *tep;
+-  while (te != NULL
++  while (te != TCACHE_END (tcache)
+          && __glibc_unlikely (chunksize (mem2chunk (te)) < nb))
+     {
+       tep = & (te->next);
+-      te = REVEAL_PTR (te->next);
++      te = REVEAL_PTR (tcache, te->next);
+       *mangled = true;
+     }
+ 
+@@ -2916,7 +2935,7 @@ tcache_get_large (size_t tc_idx, size_t nb)
+   tcache_entry *te;
+   entry = tcache_location_large (nb, tc_idx, &mangled, &te);
+ 
+-  if (te == NULL || nb != chunksize (mem2chunk (te)))
++  if (te == TCACHE_END (tcache) || nb != chunksize (mem2chunk (te)))
+     return NULL;
+ 
+   return tcache_get_n (tc_idx, entry, mangled);
+@@ -2939,17 +2958,17 @@ tcache_get_align (size_t nb, size_t alignment)
+       bool mangled = false;
+       size_t csize = 0;
+ 
+-      while (te != NULL
++      while (te != TCACHE_END (tcache)
+ 	     && ((csize = chunksize (mem2chunk (te))) < nb
+ 		 || (csize == nb
+ 	             && !PTR_IS_ALIGNED (te, alignment))))
+         {
+           tep = & (te->next);
+-          te = REVEAL_PTR (te->next);
++          te = REVEAL_PTR (tcache, te->next);
+           mangled = true;
+         }
+ 
+-      if (te != NULL
++      if (te != TCACHE_END (tcache)
+ 	  && csize == nb
+ 	  && PTR_IS_ALIGNED (te, alignment))
+ 	return tcache_get_n (tc_idx, tep, mangled);
+@@ -2968,8 +2987,8 @@ tcache_double_free_verify (tcache_entry *e)
+       size_t cnt = 0;
+       LIBC_PROBE (memory_tcache_double_free, 2, e, tc_idx);
+       for (tmp = tcache->entries[tc_idx];
+-	   tmp;
+-	   tmp = REVEAL_PTR (tmp->next), ++cnt)
++	   tmp != TCACHE_END (tcache);
++	   tmp = REVEAL_PTR (tcache, tmp->next), ++cnt)
+ 	{
+ 	  if (cnt >= mp_.tcache_count)
+ 	    malloc_printerr ("free(): too many chunks detected in tcache");
+@@ -3003,13 +3022,13 @@ tcache_thread_shutdown (void)
+      heap for coalescing.  */
+   for (i = 0; i < TCACHE_MAX_BINS; ++i)
+     {
+-      while (tcache_tmp->entries[i])
++      while (tcache_tmp->entries[i] != TCACHE_END (tcache_tmp))
+ 	{
+ 	  tcache_entry *e = tcache_tmp->entries[i];
+ 	  if (__glibc_unlikely (misaligned_mem (e)))
+ 	    malloc_printerr ("tcache_thread_shutdown(): "
+ 			     "unaligned tcache chunk detected");
+-	  tcache_tmp->entries[i] = REVEAL_PTR (e->next);
++	  tcache_tmp->entries[i] = REVEAL_PTR (tcache_tmp, e->next);
+ 	  e->key = 0;
+ 	  p = mem2chunk (e);
+ 	  _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
+@@ -3020,6 +3039,32 @@ tcache_thread_shutdown (void)
+   _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
+ }
+ 
++/* Choose an odd mask with at least eight set bits and eight clear bits.
++   Limit the number of samples because the caller may hold an arena
++   lock and random_bits can return the same value repeatedly.  */
++static uint32_t
++tcache_link_mask (void)
++{
++  int saved_errno = errno;
++  uint32_t mask;
++  for (int attempt = 0; attempt < 8; ++attempt)
++    {
++      mask = random_bits () | 1;
++      unsigned int ones = stdc_count_ones (mask);
++      if (ones >= 8 && ones <= 24)
++	goto out;
++    }
++
++  /* The last sample differs from all zeros or all ones by at most
++     seven bits.  Flipping every other bit leaves 9 to 23 bits set.
++     Bit 0 is not flipped, so the mask stays odd.  */
++  mask ^= 0xaaaaaaaa;
++
++out:
++  __set_errno (saved_errno);
++  return mask;
++}
++
+ /* Initialize tcache.  In the rare case there isn't any memory available,
+    later calls will retry initialization.  */
+ static void
+@@ -3044,9 +3089,12 @@ tcache_init (mstate av)
+     }
+   else
+     {
+-      memset (tcache, 0, bytes);
++      tcache->link_mask = tcache_link_mask ();
+       for (int i = 0; i < TCACHE_MAX_BINS; i++)
+-	tcache->num_slots[i] = mp_.tcache_count;
++	{
++	  tcache->num_slots[i] = mp_.tcache_count;
++	  tcache->entries[i] = TCACHE_END (tcache);
++	}
+     }
+ }
+ 
+@@ -3108,8 +3156,9 @@ __libc_malloc (size_t bytes)
+ 
+       if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
+         {
+-	  if (tcache->entries[tc_idx] != NULL)
+-	    return tcache_get (tc_idx);
++	  tcache_entry *e = tcache_first (tc_idx);
++	  if (e != TCACHE_END (tcache))
++	    return tcache_get (tc_idx, e);
+ 	}
+       else
+         {
+@@ -3530,8 +3579,10 @@ __libc_calloc (size_t n, size_t elem_size)
+ 
+       if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
+ 	{
+-	  if (tcache->entries[tc_idx] != NULL)
+-	    return clear_memory (tcache_get (tc_idx), tidx2usize (tc_idx));
++	  tcache_entry *e = tcache_first (tc_idx);
++	  if (e != TCACHE_END (tcache))
++	    return clear_memory (tcache_get (tc_idx, e),
++				 tidx2usize (tc_idx));
+ 	}
+       else
+ 	{
+diff --git a/malloc/tst-tcache-link-mask.c b/malloc/tst-tcache-link-mask.c
+new file mode 100644
+index 0000000..2ab11a7
+--- /dev/null
++++ b/malloc/tst-tcache-link-mask.c
+@@ -0,0 +1,68 @@
++/* Test the encoding of tcache links.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <support/check.h>
++#include <support/test-pointer.h>
++#include <support/xthread.h>
++
++/* Return the stored link of the free chunk at P.  */
++static uintptr_t
++stored_link (void *p)
++{
++  return *(volatile uintptr_t *) support_ptr_after_free (p);
++}
++
++/* Run in a new thread so that the bin starts empty.  */
++static void *
++check_links (void *closure)
++{
++  void *volatile p[3];
++  uintptr_t addr[3];
++  for (int i = 0; i < 3; ++i)
++    {
++      p[i] = malloc (0x20);
++      TEST_VERIFY_EXIT (p[i] != NULL);
++      addr[i] = (uintptr_t) p[i];
++    }
++  for (int i = 0; i < 3; ++i)
++    free (p[i]);
++
++  /* The last link reveals neither an address nor the mask.  The others
++     use one odd mask, wherever they are stored.  */
++  TEST_COMPARE (stored_link (p[0]), 0);
++  uintptr_t mask = stored_link (p[1]) ^ addr[0];
++  TEST_COMPARE (stored_link (p[2]) ^ addr[1], mask);
++  TEST_COMPARE (mask & 1, 1);
++
++  /* The bin returns its chunks in reverse order and is then empty.  */
++  for (int i = 2; i >= 0; --i)
++    TEST_COMPARE ((uintptr_t) malloc (0x20), addr[i]);
++  TEST_VERIFY (malloc (0x20) != NULL);
++  return NULL;
++}
++
++static int
++do_test (void)
++{
++  xpthread_join (xpthread_create (NULL, check_links, NULL));
++  return 0;
++}
++
++#include <support/test-driver.c>
+-- 
+2.53.0
+

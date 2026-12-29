@@ -1,28 +1,24 @@
 glibc 2.44 on Linux x86-64 and i686
-TIMEOUTFACTOR=4 make -j6 subdirs=malloc check
+TIMEOUTFACTOR=4 make -j9 subdirs=malloc check run-built-tests=yes
 
-ABI / stage             PASS    UNSUPPORTED    FAIL
-x86-64 Patch 1 only      324             43       0
-x86-64 Patches 1 and 2   324             43       0
-i686 Patches 1 and 2     321             43       0
+ABI       PASS    UNSUPPORTED    FAIL
+x86-64     324             43       0
+i686       321             43       0
 
-Each x86-64 invocation includes seven top-level checks; the malloc
-subdirectory reported 317 passes and 43 unsupported HugeTLB tests at
-both stages. Its two summaries are identical and are recorded once in
-malloc-check.sum.
+The x86-64 run includes seven top-level checks. The malloc subdirectory
+reported 317 passes and 43 unsupported HugeTLB tests (malloc-check.sum).
 
-The i686 invocation (-m32 -march=i686, run-built-tests=yes) includes
-five top-level checks; the malloc subdirectory reported 316 passes and
-43 unsupported HugeTLB tests, recorded in i686-malloc-check.sum.
+The i686 run (-m32 -march=i686) includes five top-level checks. The
+malloc subdirectory reported 316 passes and 43 unsupported HugeTLB tests
+(i686-malloc-check.sum).
 
-Separate external checks on x86-64 (both stages)
+Separate external checks on x86-64
   30 lifecycle and sorted-bin cases (tests/run.sh)
-  13 unaligned-link and terminal-parity cases: 2 sanity/parity + 11 SIGABRT (tests/unaligned.c)
+   5 terminal-link and unaligned-link cases: 2 sanity/terminal + 3 SIGABRT (tests/unaligned.c)
    8 early allocation and namespace cases (tests/early.sh)
   18 startup getrandom and fault-injection cases (tests/startup.py)
    2 seccomp lazy-initialization cases (tests/seccomp.c)
-All 71 passed at each stage.
+All 63 passed.
 
-On i686 Stage 2, all 13 unaligned-link and terminal-parity cases
-(2 sanity/parity + 11 SIGABRT) and 35 startup fault-injection,
-lifecycle, and sorted-bin checks also passed.
+On i686, all 5 terminal-link and unaligned-link cases and 35 startup
+fault-injection, lifecycle and sorted-bin checks also passed.
