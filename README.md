@@ -105,11 +105,11 @@ Measurements used the three unmodified drivers of the same master commit on one 
 
 ## Validation
 
-On Linux x86-64, a clean master build with the patch passed 326 checks with 43 unsupported HugeTLB tests and zero failures ([malloc test summary](results/malloc-check.sum)). On Linux i686 (`-m32 -march=i686`), a clean build passed 321 checks with 43 unsupported and zero failures ([i686 malloc summary](results/i686-malloc-check.sum)). Stock master passed 321 with 42 unsupported. The difference is the new test. See [check totals](results/check-totals.txt) for top-level and external test counts.
+On Linux x86-64, a clean master build with the patch passed 324 checks with 43 unsupported HugeTLB tests and zero failures ([malloc test summary](results/malloc-check.sum)). On Linux i686 (`-m32 -march=i686`), a clean build passed 319 checks with 43 unsupported and zero failures ([i686 malloc summary](results/i686-malloc-check.sum)). Stock master passed 321 with 42 unsupported. The difference is the new test. See [check totals](results/check-totals.txt) for top-level and external test counts.
 
-The timed x86-64 library is the `libc.so` of this clean build.
+The timed x86-64 library comes from an earlier clean build of the same `malloc.c`. Only the new test and its Makefile entries differ, and the two `libc.so` files disassemble identically.
 
-The new glibc test `tst-tcache-link-mask` checks the stored links and passed in all variants that ran. It fails on stock master.
+The new glibc test `tst-tcache-link-mask` checks the stored links and passed in all variants that ran. It fails on stock master. The test removes memory tags before comparing addresses, because under MTE `malloc` returns tagged pointers while links hold untagged ones. This was checked on x86-64 with emulated tags, not on MTE hardware.
 
 External tests exercise [lifecycle and sorted bins](tests/run.sh), [terminal links and unaligned-link detection](tests/unaligned.c), [early allocations and new namespaces](tests/early.sh), [startup error handling](tests/startup.py) and [lazy initialization under seccomp](tests/seccomp.c). All 63 external checks passed on x86-64. On i686, all 5 `unaligned.c` checks and 35 startup fault-injection, lifecycle and sorted-bin checks passed. Static GNU Hurd remains untested.
 

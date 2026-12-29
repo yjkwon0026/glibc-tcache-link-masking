@@ -29,14 +29,14 @@ Batches of 25 in bench-malloc-simple take up to 5% longer.
 
 Add tst-tcache-link-mask to check the stored links.
 ---
- malloc/Makefile               |  3 ++
+ malloc/Makefile               |  6 +++
  malloc/malloc.c               | 96 ++++++++++++++++++++++++-----------
- malloc/tst-tcache-link-mask.c | 68 +++++++++++++++++++++++++
- 3 files changed, 136 insertions(+), 31 deletions(-)
+ malloc/tst-tcache-link-mask.c | 76 +++++++++++++++++++++++++++
+ 3 files changed, 147 insertions(+), 31 deletions(-)
  create mode 100644 malloc/tst-tcache-link-mask.c
 
 diff --git a/malloc/Makefile b/malloc/Makefile
-index 7b704f51..8a46d184 100644
+index 7b704f51..b591885a 100644
 --- a/malloc/Makefile
 +++ b/malloc/Makefile
 @@ -68,6 +68,7 @@ tests := \
@@ -63,6 +63,16 @@ index 7b704f51..8a46d184 100644
  # tests-exclude-mcheck
  
  tests-mcheck = $(filter-out $(tests-exclude-mcheck) $(tests-static), $(tests))
+@@ -290,6 +293,9 @@ tests-link-with-libpthread = \
+   tst-memalign-3 \
+   tst-memalign-3-malloc-hugetlb1 \
+   tst-memalign-3-malloc-hugetlb2 \
++  tst-tcache-link-mask \
++  tst-tcache-link-mask-malloc-hugetlb1 \
++  tst-tcache-link-mask-malloc-hugetlb2 \
+ # tests-link-with-libpthread
+ 
+ $(addprefix $(objpfx), $(tests-link-with-libpthread)): $(shared-thread-library)
 diff --git a/malloc/malloc.c b/malloc/malloc.c
 index 73de627a..e3c01f0a 100644
 --- a/malloc/malloc.c
@@ -289,10 +299,10 @@ index 73de627a..e3c01f0a 100644
  	  return __libc_calloc_small (chunksize2usable (nb));
 diff --git a/malloc/tst-tcache-link-mask.c b/malloc/tst-tcache-link-mask.c
 new file mode 100644
-index 00000000..2ab11a78
+index 00000000..cb0546df
 --- /dev/null
 +++ b/malloc/tst-tcache-link-mask.c
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,76 @@
 +/* Test the encoding of tcache links.
 +   Copyright (C) 2026 Free Software Foundation, Inc.
 +   This file is part of the GNU C Library.
@@ -317,11 +327,19 @@ index 00000000..2ab11a78
 +#include <support/test-pointer.h>
 +#include <support/xthread.h>
 +
-+/* Return the stored link of the free chunk at P.  */
++/* Return the address of P without its memory tag.  With MTE, malloc
++   returns tagged pointers but stores untagged addresses in links.  */
 +static uintptr_t
-+stored_link (void *p)
++untagged_address (void *p)
 +{
-+  return *(volatile uintptr_t *) support_ptr_after_free (p);
++  return (uintptr_t) support_ptr_after_free (p);
++}
++
++/* Return the stored link of the free chunk at the untagged ADDR.  */
++static uintptr_t
++stored_link (uintptr_t addr)
++{
++  return *(volatile uintptr_t *) addr;
 +}
 +
 +/* Run in a new thread so that the bin starts empty.  */
@@ -334,21 +352,21 @@ index 00000000..2ab11a78
 +    {
 +      p[i] = malloc (0x20);
 +      TEST_VERIFY_EXIT (p[i] != NULL);
-+      addr[i] = (uintptr_t) p[i];
++      addr[i] = untagged_address (p[i]);
 +    }
 +  for (int i = 0; i < 3; ++i)
 +    free (p[i]);
 +
 +  /* The last link reveals neither an address nor the mask.  The others
 +     use one odd mask, wherever they are stored.  */
-+  TEST_COMPARE (stored_link (p[0]), 0);
-+  uintptr_t mask = stored_link (p[1]) ^ addr[0];
-+  TEST_COMPARE (stored_link (p[2]) ^ addr[1], mask);
++  TEST_COMPARE (stored_link (addr[0]), 0);
++  uintptr_t mask = stored_link (addr[1]) ^ addr[0];
++  TEST_COMPARE (stored_link (addr[2]) ^ addr[1], mask);
 +  TEST_COMPARE (mask & 1, 1);
 +
 +  /* The bin returns its chunks in reverse order and is then empty.  */
 +  for (int i = 2; i >= 0; --i)
-+    TEST_COMPARE ((uintptr_t) malloc (0x20), addr[i]);
++    TEST_COMPARE (untagged_address (malloc (0x20)), addr[i]);
 +  TEST_VERIFY (malloc (0x20) != NULL);
 +  return NULL;
 +}
