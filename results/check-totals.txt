@@ -4,16 +4,16 @@ TIMEOUTFACTOR=4 make -j9 subdirs=malloc check run-built-tests=yes
 
 Build              PASS    UNSUPPORTED    FAIL
 x86-64 stock        321             42       0
-x86-64 patched      324             43       0
-i686 patched        319             43       0
+x86-64 patched      326             43       0
+i686 patched        321             43       0
 
 The x86-64 runs include eight top-level checks. The malloc subdirectory
-of the patched build reported 316 passes and 43 unsupported HugeTLB tests
-(malloc-check.sum). The four results missing from stock are the variants of
-the new test tst-tcache-link-mask.
+of the patched build reported 318 passes and 43 unsupported HugeTLB tests
+(malloc-check.sum). The six results missing from stock are four variants of
+tst-tcache-link-mask and two of tst-malloc-tcache-large.
 
 The i686 run (-m32 -march=i686) includes five top-level checks. The
-malloc subdirectory reported 314 passes and 43 unsupported HugeTLB tests
+malloc subdirectory reported 316 passes and 43 unsupported HugeTLB tests
 (i686-malloc-check.sum).
 
 Separate external checks on x86-64
