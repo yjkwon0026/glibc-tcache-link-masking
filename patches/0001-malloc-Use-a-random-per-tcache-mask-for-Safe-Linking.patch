@@ -28,6 +28,8 @@ Loading the mask makes the four-slot loop of bench-malloc-tcache about
 Batches of 25 in bench-malloc-simple take up to 5% longer.
 
 Add tst-tcache-link-mask to check the stored links.
+
+Signed-off-by: Youngjae Kwon <yjkwon0026@snu.ac.kr>
 ---
  malloc/Makefile               |  6 +++
  malloc/malloc.c               | 96 ++++++++++++++++++++++++-----------
@@ -299,12 +301,12 @@ index 73de627a..e3c01f0a 100644
  	  return __libc_calloc_small (chunksize2usable (nb));
 diff --git a/malloc/tst-tcache-link-mask.c b/malloc/tst-tcache-link-mask.c
 new file mode 100644
-index 00000000..cb0546df
+index 00000000..cfb26e17
 --- /dev/null
 +++ b/malloc/tst-tcache-link-mask.c
 @@ -0,0 +1,76 @@
 +/* Test the encoding of tcache links.
-+   Copyright (C) 2026 Free Software Foundation, Inc.
++   Copyright The GNU Toolchain Authors.
 +   This file is part of the GNU C Library.
 +
 +   The GNU C Library is free software; you can redistribute it and/or
