@@ -37,7 +37,6 @@ to 3.5% longer, and bench-malloc-thread with 16 threads about 1%.
 Add tst-tcache-link-mask to check the stored links.
 
 Signed-off-by: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  malloc/Makefile               |  6 +++
  malloc/malloc.c               | 99 ++++++++++++++++++++++++-----------
