@@ -1,6 +1,6 @@
-From 2cb6d77f4364c4f2c6727e091d7680bf0d841628 Mon Sep 17 00:00:00 2001
+From c1fa6bb7356ac4bfefac46eea2706ec221cc1736 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Wed, 30 Dec 2026 15:43:02 +0900
+Date: Wed, 30 Dec 2026 15:45:32 +0900
 Subject: [PATCH] malloc: Use a random per-tcache mask for Safe-Linking
 
 Safe-Linking encodes each tcache link with the address of the link
@@ -13,10 +13,11 @@ form one mask per cache.  Using the unshifted address cancels the
 heap base when the cache and successor share an aligned thread heap.
 The random bits keep the heap offsets alone from determining the link.
 
-Encoding NULL would expose the mask, so end each list with the mask
-itself.  It is odd and thus never equals a chunk address, and the last
-link is stored as zero.  The dummy caches need no change, because their
-mask and heads are all zero.
+Encoding NULL would reveal the mask.  Use the mask itself as the
+end-of-list marker so that the last link is stored as zero.
+The mask is odd and therefore cannot be a valid chunk address.
+The dummy caches need no change, because their mask and heads are
+all zero.
 
 Require 8 to 24 set bits in the low 32 bits of the mask.  Since
 tcache_init can run under an arena lock, try at most eight samples.
