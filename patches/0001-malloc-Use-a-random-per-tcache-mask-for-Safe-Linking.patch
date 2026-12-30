@@ -1,6 +1,6 @@
-From 2a2a95ddadcc6b72458ce03b829f0bfe04858aff Mon Sep 17 00:00:00 2001
+From 2cb6d77f4364c4f2c6727e091d7680bf0d841628 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Wed, 30 Dec 2026 11:27:27 +0900
+Date: Wed, 30 Dec 2026 15:43:02 +0900
 Subject: [PATCH] malloc: Use a random per-tcache mask for Safe-Linking
 
 Safe-Linking encodes each tcache link with the address of the link
@@ -8,31 +8,20 @@ itself.  A NULL successor therefore exposes the 4 KiB region of the
 link, and a successor at a known distance ties both operands of the
 encoding to the same unknown address.
 
-Encode links with a mask that is chosen once for each tcache.  It is the
-address of the tcache XORed with a random_bits value.  The tcache
-usually comes from the same arena as its chunks, so in a thread arena
-the address of the heap cancels out.  A link then depends only on the
-random bits and on where the tcache and the chunk lie in the heap.
-
-Both parts are needed.  With the address alone, links could be forged
-from known positions in the heap.  With random_bits alone, one link
-could reveal the address of a chunk whose position in a thread heap is
-known, because the four bytes of a random_bits value always XOR to zero.
-Do not shift the address, so that its upper bits cancel out as well.
+XOR the tcache address with random_bits () and set the low bit to
+form one mask per cache.  Using the unshifted address cancels the
+heap base when the cache and successor share an aligned thread heap.
+The random bits keep the heap offsets alone from determining the link.
 
 Encoding NULL would expose the mask, so end each list with the mask
 itself.  It is odd and thus never equals a chunk address, and the last
 link is stored as zero.  The dummy caches need no change, because their
 mask and heads are all zero.
 
-Require 8 to 24 set bits in the low half of the mask, similar to the
-check for tcache_key.  tcache_init can run under an arena lock, so stop
-after eight attempts and flip every other bit of the last sample.
-random_bits reads the clock, so the random bits can be predictable.
-
-Loading the mask makes the four-slot loop of bench-malloc-tcache about
-10% slower for small bins on Raptor Cove.  bench-malloc-simple takes up
-to 3.5% longer, and bench-malloc-thread with 16 threads about 1%.
+Require 8 to 24 set bits in the low 32 bits of the mask.  Since
+tcache_init can run under an arena lock, try at most eight samples.
+If all fail, flip every other bit of the last sample.  The output
+of random_bits () can be predictable because it reads the clock.
 
 Add tst-tcache-link-mask to check the stored links.
 
