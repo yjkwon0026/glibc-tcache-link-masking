@@ -147,7 +147,7 @@ On Linux x86-64, a clean master build with the patch passed 324 checks with 43 u
 
 The timed x86-64 library is the one that passed these tests.
 
-The suite totals above include the original `tst-tcache-link-mask`. The revised test checks the stored links, LIFO reuse and a fourth allocation distinct from the three live chunks. It compares untagged addresses and checks the upper 32 bits only on 64-bit builds, assuming the cache and successor share a thread heap. The allocator and benchmark binaries are unchanged.
+The suite totals above include the original `tst-tcache-link-mask`. The revised test checks that two nonterminal links in different 4 KiB regions use the same odd mask. It also checks the zero terminal link, LIFO reuse and a fourth allocation distinct from the three live chunks. It compares untagged addresses and checks the upper 32 bits only on 64-bit builds, assuming the cache and successor share a thread heap. The allocator and benchmark binaries are unchanged.
 
 The revised test was rebuilt separately on x86-64 and i686. The default, `hugetlb=1` and large-tcache runs passed on both ABIs. The host lacked reserved pages for `hugetlb=2`. On x86-64, the test failed on stock as expected and passed with emulated memory tags on the patched build. Hardware MTE remains untested.
 

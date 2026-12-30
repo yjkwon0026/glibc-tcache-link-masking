@@ -1,6 +1,6 @@
-From 9b02b145841523645aaad75a7d54d04b4f536bb7 Mon Sep 17 00:00:00 2001
+From 724b700ef5065037814d0ab6470043ea37e4a455 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Wed, 30 Dec 2026 15:49:42 +0900
+Date: Wed, 30 Dec 2026 16:08:51 +0900
 Subject: [PATCH] malloc: Use a random per-tcache mask for Safe-Linking
 
 Safe-Linking encodes each tcache link with the address of the link
@@ -28,10 +28,10 @@ Add tst-tcache-link-mask to check the stored links.
 
 Signed-off-by: Youngjae Kwon <yjkwon0026@snu.ac.kr>
 ---
- malloc/Makefile               |  6 +++
- malloc/malloc.c               | 99 ++++++++++++++++++++++++-----------
- malloc/tst-tcache-link-mask.c | 92 ++++++++++++++++++++++++++++++++
- 3 files changed, 166 insertions(+), 31 deletions(-)
+ malloc/Makefile               |   6 ++
+ malloc/malloc.c               |  99 ++++++++++++++++++++++----------
+ malloc/tst-tcache-link-mask.c | 103 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 177 insertions(+), 31 deletions(-)
  create mode 100644 malloc/tst-tcache-link-mask.c
 
 diff --git a/malloc/Makefile b/malloc/Makefile
@@ -301,10 +301,10 @@ index 73de627a..356f980a 100644
  	  return __libc_calloc_small (chunksize2usable (nb));
 diff --git a/malloc/tst-tcache-link-mask.c b/malloc/tst-tcache-link-mask.c
 new file mode 100644
-index 00000000..f06d35ca
+index 00000000..ef70d381
 --- /dev/null
 +++ b/malloc/tst-tcache-link-mask.c
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,103 @@
 +/* Test the encoding of tcache links.
 +   Copyright The GNU Toolchain Authors.
 +   This file is part of the GNU C Library.
@@ -350,17 +350,26 @@ index 00000000..f06d35ca
 +check_links (void *closure)
 +{
 +  void *volatile p[4];
++  void *spacer[2];
 +  uintptr_t addr[3];
 +  for (int i = 0; i < 3; ++i)
 +    {
 +      p[i] = xmalloc (0x20);
 +      addr[i] = untagged_address (p[i]);
++      if (i < 2)
++	spacer[i] = xmalloc (0x1000);
 +    }
++
++  /* Stock Safe-Linking uses a different mask for each 4 KiB region.
++     Check the locations of the two nonterminal links before freeing.  */
++  if ((addr[1] >> 12) == (addr[2] >> 12))
++    FAIL_UNSUPPORTED ("Both nonterminal links are in the same 4 KiB region");
++
 +  for (int i = 0; i < 3; ++i)
 +    free (p[i]);
 +
-+  /* The last link reveals neither an address nor the mask.  The others
-+     use one odd mask, wherever they are stored.  */
++  /* The last link is zero.  The other two use the same odd mask
++     across 4 KiB regions.  */
 +  TEST_COMPARE (stored_link (addr[0]), 0);
 +  uintptr_t mask = stored_link (addr[1]) ^ addr[0];
 +  TEST_COMPARE (stored_link (addr[2]) ^ addr[1], mask);
@@ -386,6 +395,8 @@ index 00000000..f06d35ca
 +
 +  for (int i = 0; i < 4; ++i)
 +    free (p[i]);
++  for (int i = 0; i < 2; ++i)
++    free (spacer[i]);
 +  return NULL;
 +}
 +
