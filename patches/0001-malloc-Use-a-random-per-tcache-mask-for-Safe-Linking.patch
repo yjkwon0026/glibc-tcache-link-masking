@@ -1,6 +1,6 @@
-From c1fa6bb7356ac4bfefac46eea2706ec221cc1736 Mon Sep 17 00:00:00 2001
+From 9b02b145841523645aaad75a7d54d04b4f536bb7 Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Wed, 30 Dec 2026 15:45:32 +0900
+Date: Wed, 30 Dec 2026 15:49:42 +0900
 Subject: [PATCH] malloc: Use a random per-tcache mask for Safe-Linking
 
 Safe-Linking encodes each tcache link with the address of the link
@@ -30,8 +30,8 @@ Signed-off-by: Youngjae Kwon <yjkwon0026@snu.ac.kr>
 ---
  malloc/Makefile               |  6 +++
  malloc/malloc.c               | 99 ++++++++++++++++++++++++-----------
- malloc/tst-tcache-link-mask.c | 80 ++++++++++++++++++++++++++++
- 3 files changed, 154 insertions(+), 31 deletions(-)
+ malloc/tst-tcache-link-mask.c | 92 ++++++++++++++++++++++++++++++++
+ 3 files changed, 166 insertions(+), 31 deletions(-)
  create mode 100644 malloc/tst-tcache-link-mask.c
 
 diff --git a/malloc/Makefile b/malloc/Makefile
@@ -301,10 +301,10 @@ index 73de627a..356f980a 100644
  	  return __libc_calloc_small (chunksize2usable (nb));
 diff --git a/malloc/tst-tcache-link-mask.c b/malloc/tst-tcache-link-mask.c
 new file mode 100644
-index 00000000..bef693be
+index 00000000..f06d35ca
 --- /dev/null
 +++ b/malloc/tst-tcache-link-mask.c
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,92 @@
 +/* Test the encoding of tcache links.
 +   Copyright The GNU Toolchain Authors.
 +   This file is part of the GNU C Library.
@@ -326,6 +326,7 @@ index 00000000..bef693be
 +#include <stdint.h>
 +#include <stdlib.h>
 +#include <support/check.h>
++#include <support/support.h>
 +#include <support/test-pointer.h>
 +#include <support/xthread.h>
 +
@@ -348,12 +349,11 @@ index 00000000..bef693be
 +static void *
 +check_links (void *closure)
 +{
-+  void *volatile p[3];
++  void *volatile p[4];
 +  uintptr_t addr[3];
 +  for (int i = 0; i < 3; ++i)
 +    {
-+      p[i] = malloc (0x20);
-+      TEST_VERIFY_EXIT (p[i] != NULL);
++      p[i] = xmalloc (0x20);
 +      addr[i] = untagged_address (p[i]);
 +    }
 +  for (int i = 0; i < 3; ++i)
@@ -366,14 +366,26 @@ index 00000000..bef693be
 +  TEST_COMPARE (stored_link (addr[2]) ^ addr[1], mask);
 +  TEST_COMPARE (mask & 1, 1);
 +
-+  /* The cache and the chunks are in the same heap, so the upper half of
-+     a 64-bit address does not appear in a link.  */
-+  TEST_COMPARE (stored_link (addr[1]) >> 31 >> 1, 0);
++#if UINTPTR_MAX > UINT32_MAX
++  /* This check assumes the cache and the chunks share a thread heap.  */
++  TEST_COMPARE (stored_link (addr[1]) >> 32, 0);
++#endif
 +
-+  /* The bin returns its chunks in reverse order and is then empty.  */
++  /* The bin returns its three chunks in reverse order.  */
 +  for (int i = 2; i >= 0; --i)
-+    TEST_COMPARE (untagged_address (malloc (0x20)), addr[i]);
-+  TEST_VERIFY (malloc (0x20) != NULL);
++    {
++      p[i] = xmalloc (0x20);
++      TEST_COMPARE (untagged_address (p[i]), addr[i]);
++    }
++
++  /* The next allocation must be distinct from all three live chunks.  */
++  p[3] = xmalloc (0x20);
++  uintptr_t extra = untagged_address (p[3]);
++  for (int i = 0; i < 3; ++i)
++    TEST_VERIFY_EXIT (extra != addr[i]);
++
++  for (int i = 0; i < 4; ++i)
++    free (p[i]);
 +  return NULL;
 +}
 +

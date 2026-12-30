@@ -147,7 +147,9 @@ On Linux x86-64, a clean master build with the patch passed 324 checks with 43 u
 
 The timed x86-64 library is the one that passed these tests.
 
-The new glibc test `tst-tcache-link-mask` checks the stored links, including that the upper half of a 64-bit address does not appear in them, and passed in all variants that ran. It fails on stock master. The test removes memory tags before comparing addresses, because under MTE `malloc` returns tagged pointers while links hold untagged ones. This was checked on x86-64 with emulated tags, not on MTE hardware.
+The suite totals above include the original `tst-tcache-link-mask`. The revised test checks the stored links, LIFO reuse and a fourth allocation distinct from the three live chunks. It compares untagged addresses and checks the upper 32 bits only on 64-bit builds, assuming the cache and successor share a thread heap. The allocator and benchmark binaries are unchanged.
+
+The revised test was rebuilt separately on x86-64 and i686. The default, `hugetlb=1` and large-tcache runs passed on both ABIs. The host lacked reserved pages for `hugetlb=2`. On x86-64, the test failed on stock as expected and passed with emulated memory tags on the patched build. Hardware MTE remains untested.
 
 External tests exercise [lifecycle and sorted bins](tests/run.sh), [terminal links and unaligned-link detection](tests/unaligned.c), [early allocations and new namespaces](tests/early.sh), [startup error handling](tests/startup.py) and [lazy initialization under seccomp](tests/seccomp.c). All 63 external checks passed on x86-64. On i686, all 5 `unaligned.c` checks and 35 startup fault-injection, lifecycle and sorted-bin checks passed. Static GNU Hurd remains untested.
 
