@@ -1,6 +1,8 @@
-# Random per-tcache mask for Safe-Linking in glibc master
+# Random per-tcache Safe-Linking mask for glibc master (RFC)
 
-This [patch](patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch) replaces the position-dependent encoding of tcache links with one mask per cache, the address of the cache XORed with random bits. The mask also ends each list in place of NULL. The patch changes 99 lines of `malloc.c` (68 added, 31 removed), adds the glibc test `malloc/tst-tcache-link-mask` and targets glibc master at `7fd45ac385265c8dab12d562c43fcd32709c7b21` (2.44.9000). All results below compare patched and stock builds of that commit.
+Reading a freed tcache entry can reveal heap addresses in stock glibc. This [RFC v3 patch](patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch) stores terminal links as zero and uses one mask per cache. In the x86-64 tests, a single nonterminal link no longer revealed the heap base when the cache and successor shared a thread heap. The patch does not authenticate links. On the i5-13600K, the small-bin four-slot loop took about 10% longer on performance cores. With 16 workers, `bench-malloc-thread` took 1.14% longer and spent 2.00% more cycles in `malloc` and `free` combined.
+
+**RFC status.** This is a proposal for glibc master. The patch changes 99 lines of `malloc.c` (68 added, 31 removed) and adds `malloc/tst-tcache-link-mask`. The stock and patched builds use master commit `7fd45ac385265c8dab12d562c43fcd32709c7b21` (2.44.9000). I used AI assistance for code, testing, analysis and drafting.
 
 [Build and test](#build-and-test) · [Limits](#known-limits) · [Performance](#performance) · [Summary CSV](results/benchmarks.csv) · [Matched observations](results/paired-times.csv) · [Function cycles](results/function-cycles.csv) · [Instruction counts](results/instructions.csv)
 
@@ -23,25 +25,37 @@ Let `A` be the address of the link field and `D` its signed offset to the succes
 
 **Terminal links.** Stock reveals the link's 4 KiB region without any offset information. The patched word is always zero and reveals neither an address nor the mask. Encoding NULL instead would expose `M`.
 
-**Nonterminal links in a thread arena.** With a known offset, both stock operands depend on the same unknown address, and one link can reveal both addresses. The patched cache comes from the arena of its thread, whose heaps are aligned to 64 MiB. For a chunk in the same heap, the heap address cancels in `C XOR (A + D)`. The link then shows only the two positions in the heap, XORed with `R`.
+**Nonterminal links in a thread arena.** With a known offset, both stock operands depend on the same unknown address. One link reveals both addresses if only one candidate pair remains. The default alignment of thread heaps is 64 MiB on x86-64 and 1 MiB on i686. When the cache and successor share a thread heap, the heap base cancels in `C XOR (A + D)`.
 
-**Nonterminal links in the main arena.** This arena has no such alignment, so carries can still depend on its address. In a model with a known page offset and known distances, one link leaves about 2^17 to 2^20 candidates for address bits 12 to 31.
+**Nonterminal links in the main arena.** In the x86-64 PIE runs, the upper 32 bits of the stored link were nonzero in 100% of stock processes and 0% of patched processes. In non-PIE runs they were zero for both builds. The main arena lacks the thread heap alignment guarantee, so carries can still depend on its address. In a model with a known page offset and known distances, one patched link leaves about 2^17 to 2^20 candidates for address bits 12 to 31.
 
 Links were read from 10,000 processes per library and program type, on x86-64 with ASLR. The attacker was assumed to know the heap positions and, for forging, the process layouts seen in all other runs. The forging chances are ranges over two series, both program types (PIE and non-PIE) and both targets.
 
-| One link read in a thread arena | Stock | Patched |
+| One link read in the same thread heap as the cache | Stock | Patched |
 | --- | ---: | ---: |
 | Address recovered | 100% | 0% |
 | Part of address bits 32 to 47 visible | 100% | 0% |
-| Best chance to forge a link to TLS or a libc function | 1/14,000 to 1/17,000 | 1/40,000 to 1/50,000 |
+| Estimated chance to forge a link to TLS or a libc function | 1/15,000 to 1/17,000 | 1/40,000 to 1/50,000 |
 
 ## Known limits
 
 - **Chunks in another heap.** The heap addresses do not cancel if a chunk lies in another heap than the cache, for example because a thread frees a chunk of the main arena. In a non-PIE program, such a link shows bits 32 to 47 of the thread heap address. Together with a link to one of the thread's own chunks, it left 17 possible heaps in the test above.
 - **Several links.** XORing two words from one cache cancels the mask and reveals the XOR of the targets. With known distances, several links reveal roughly the address bits below the largest distance. In a thread heap this can give the position of the chunks in the heap, but not the address of the heap.
 - **Predictable random bits.** `random_bits()` reads the clock and is not cryptographically secure. The four bytes of its result always XOR to zero, so it has at most 24 bits of entropy. Samples may be correlated or repeated, and a stuck clock yields a predictable value. Without ASLR, these bits are the only unknown part of the mask.
-- **Overwriting without reading.** This is outside the threat model. An attacker who knows the heap positions and can only overwrite a link has to guess just the random bits to redirect it within the same heap, at best 1 in 2^24, or fewer values if the creation time of the cache is roughly known. With stock, the attacker has to guess the heap address instead, estimated at 2^18 values in a thread arena and at least 2^28 in the main arena of a PIE program.
 - **Integrity.** The scheme does not authenticate links. Moving an encoded link within one cache preserves its decoded value, and writing zero to a link ends the list there. An attacker who reads a link and knows how two addresses relate can redirect it, as with stock. Checks are those of stock: `malloc`, `calloc` and thread exit abort on an unaligned entry before using it. Walks through large bins and aligned lookups read the size of each entry before checking its alignment, so a corrupt link there can crash without a diagnostic.
+
+### Overwriting without reading
+
+The following comparison considers write-only access outside the read/write threat model. The estimates for a **full-word overwrite** assume known positions within the same heap. On the test system, the stock model estimated about 2^18 possible heap bases in a thread arena and at least 2^28 in the main arena of a PIE program. The patched model has at most 2^24 possible values of `random_bits()`. These counts do not measure protection against partial overwrites.
+
+A separate test covered **overwrites of the least significant byte** on the same stock and patched builds. Each cell counts how often `malloc` returned the specified address in 4,000 trials with a fixed value from another process.
+
+| Arena | Stock | Patched |
+| --- | ---: | ---: |
+| Thread | 4,000 / 4,000 | 24 / 4,000 |
+| Main | 20 / 4,000 | 33 / 4,000 |
+
+The observed count fell in the thread arena and rose in the main arena. In the main arena, the mask's fixed low bit leaves one fewer bit of uncertainty for the low byte. Under a uniform model the corresponding probabilities are 1/256 for stock and 1/128 for the patch. The counts above describe only the tested setup.
 
 ## Implementation
 
@@ -60,7 +74,7 @@ Links were read from 10,000 processes per library and program type, on x86-64 wi
 - **A shifted cache address.** With `>> 12` as in stock, the upper bits do not cancel, and both operands of the encoding again depend on one unknown address.
 - **Addresses outside the heap.** The addresses of thread-local variables, libc data and stack variables have a fixed distance to valuable targets, so a link to such a target could be forged without knowing any absolute address.
 - **OR or AND instead of XOR.** Either exposes the random bits wherever the address bit is known to be zero (OR) or one (AND).
-- **Encoded bin heads.** Masking the heads as well and storing NULL as zero removes the end marker and simplifies the list walks. Stored links are identical, so disclosure does not change. Batches of 25 at 1 KiB took 2.6% to 9.7% longer than with plain heads (36 pairs, same commit and host, measured with the earlier 32-bit mask), so heads stay plain.
+- **Encoded bin heads.** Masking the heads as well and storing NULL as zero removes the end marker and simplifies the list walks. Stored links are identical. The comparison used the earlier 32-bit mask on the same commit and host (36 pairs per workload). With encoded heads, batches of 25 at 64 B in the main arena ran 2.9% faster before thread creation and 8.8% faster afterwards. The four-slot loop ran 2.7% faster at 2 KiB and 3.1% faster at 8 KiB. Batches of 25 at 1 KiB took 2.6% to 9.7% longer across the three arena and threading configurations. This slowdown repeated in all three runs, so the RFC keeps plain heads.
 
 ## Performance
 
@@ -141,31 +155,36 @@ On this system the startup probe observed stock `getrandom` requests (`16` and `
 
 ## Build and test
 
-Start in this repository with Git, the glibc build prerequisites, GCC 15, Python 3, and `strace` with fault injection support. These commands build locally without replacing the host libc.
+Start in this repository with Git, the glibc build prerequisites, GCC 15, Python 3, and `strace` with fault injection support. These commands build locally without replacing the host libc. Each block runs in a subshell so that `set -e` and `ulimit` affect only that block.
 
 ```sh
-set -e
-git clone https://sourceware.org/git/glibc.git
-git -C glibc checkout 7fd45ac385265c8dab12d562c43fcd32709c7b21
-git -C glibc apply --whitespace=error "$PWD"/patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch
-mkdir build
-(cd build && ../glibc/configure --prefix=/usr --disable-werror CC=gcc-15 CFLAGS="-O2 -g -U_FORTIFY_SOURCE")
-make -C build -j8
-TIMEOUTFACTOR=4 make -C build -j6 subdirs=malloc check
-bash tests/run.sh build
-bash tests/early.sh build
-python3 -B tests/startup.py build
+(
+  set -e
+  git clone https://sourceware.org/git/glibc.git
+  git -C glibc checkout 7fd45ac385265c8dab12d562c43fcd32709c7b21
+  git -C glibc apply --whitespace=error "$PWD"/patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch
+  mkdir build
+  (cd build && ../glibc/configure --prefix=/usr --disable-werror CC=gcc-15 CFLAGS="-O2 -g -U_FORTIFY_SOURCE")
+  make -C build -j8
+  TIMEOUTFACTOR=4 make -C build -j6 subdirs=malloc check
+  bash tests/run.sh build
+  bash tests/early.sh build
+  python3 -B tests/startup.py build
+)
 ```
 
 Run the terminal-link and unaligned-link check and the optional Linux x86-64 seccomp check with core dumps disabled for the disposable abort/filter child processes.
 
 ```sh
-ulimit -c 0
-gcc-15 -O2 -std=c11 -fno-builtin -Wall -Wextra -Werror -pthread tests/unaligned.c -o build/unaligned
-env -i GLIBC_TUNABLES=glibc.malloc.tcache_max=2097152 build/elf/ld.so --inhibit-cache --library-path build build/unaligned
-gcc-15 -O2 -std=c11 -fno-builtin -Wall -Wextra -Werror -pthread tests/seccomp.c -o build/seccomp
-env -i build/elf/ld.so --inhibit-cache --library-path build build/seccomp cached
-env -i GLIBC_TUNABLES=glibc.malloc.tcache_count=0 build/elf/ld.so --inhibit-cache --library-path build build/seccomp disabled
+(
+  set -e
+  ulimit -c 0
+  gcc-15 -O2 -std=c11 -fno-builtin -Wall -Wextra -Werror -pthread tests/unaligned.c -o build/unaligned
+  env -i GLIBC_TUNABLES=glibc.malloc.tcache_max=2097152 build/elf/ld.so --inhibit-cache --library-path build build/unaligned
+  gcc-15 -O2 -std=c11 -fno-builtin -Wall -Wextra -Werror -pthread tests/seccomp.c -o build/seccomp
+  env -i build/elf/ld.so --inhibit-cache --library-path build build/seccomp cached
+  env -i GLIBC_TUNABLES=glibc.malloc.tcache_count=0 build/elf/ld.so --inhibit-cache --library-path build build/seccomp disabled
+)
 ```
 
 The external tests check for version `2.44.9000`. The patch can also be applied with `git am`. It still applied to master at `e60f6760e9b4d178968e48ae31a54cbfcb1ab32d` on 2026-12-30.
