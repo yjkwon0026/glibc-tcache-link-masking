@@ -1,6 +1,6 @@
-From 393a9ab1794fab9323754c7f495007aca2220168 Mon Sep 17 00:00:00 2001
+From 2a2a95ddadcc6b72458ce03b829f0bfe04858aff Mon Sep 17 00:00:00 2001
 From: Youngjae Kwon <yjkwon0026@snu.ac.kr>
-Date: Tue, 29 Dec 2026 17:17:30 +0900
+Date: Wed, 30 Dec 2026 11:27:27 +0900
 Subject: [PATCH] malloc: Use a random per-tcache mask for Safe-Linking
 
 Safe-Linking encodes each tcache link with the address of the link
@@ -8,33 +8,41 @@ itself.  A NULL successor therefore exposes the 4 KiB region of the
 link, and a successor at a known distance ties both operands of the
 encoding to the same unknown address.
 
-Encode links with a random 32-bit mask that is chosen for each tcache
-and does not depend on any address.  On 64-bit targets the upper pointer
-bits stay visible.
+Encode links with a mask that is chosen once for each tcache.  It is the
+address of the tcache XORed with a random_bits value.  The tcache
+usually comes from the same arena as its chunks, so in a thread arena
+the address of the heap cancels out.  A link then depends only on the
+random bits and on where the tcache and the chunk lie in the heap.
+
+Both parts are needed.  With the address alone, links could be forged
+from known positions in the heap.  With random_bits alone, one link
+could reveal the address of a chunk whose position in a thread heap is
+known, because the four bytes of a random_bits value always XOR to zero.
+Do not shift the address, so that its upper bits cancel out as well.
 
 Encoding NULL would expose the mask, so end each list with the mask
 itself.  It is odd and thus never equals a chunk address, and the last
 link is stored as zero.  The dummy caches need no change, because their
 mask and heads are all zero.
 
-Require 8 to 24 set bits in the mask, similar to the check for
-tcache_key.  tcache_init can run under an arena lock, so stop after
-eight attempts and flip every other bit of the last sample.  The samples
-come from random_bits, which reads the clock, so the mask can be
-predictable.
+Require 8 to 24 set bits in the low half of the mask, similar to the
+check for tcache_key.  tcache_init can run under an arena lock, so stop
+after eight attempts and flip every other bit of the last sample.
+random_bits reads the clock, so the random bits can be predictable.
 
 Loading the mask makes the four-slot loop of bench-malloc-tcache about
-10% slower for small bins and 7% slower for large bins on Raptor Cove.
-Batches of 25 in bench-malloc-simple take up to 5% longer.
+10% slower for small bins on Raptor Cove.  bench-malloc-simple takes up
+to 3.5% longer, and bench-malloc-thread with 16 threads about 1%.
 
 Add tst-tcache-link-mask to check the stored links.
 
 Signed-off-by: Youngjae Kwon <yjkwon0026@snu.ac.kr>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  malloc/Makefile               |  6 +++
- malloc/malloc.c               | 96 ++++++++++++++++++++++++-----------
- malloc/tst-tcache-link-mask.c | 76 +++++++++++++++++++++++++++
- 3 files changed, 147 insertions(+), 31 deletions(-)
+ malloc/malloc.c               | 99 ++++++++++++++++++++++++-----------
+ malloc/tst-tcache-link-mask.c | 80 ++++++++++++++++++++++++++++
+ 3 files changed, 154 insertions(+), 31 deletions(-)
  create mode 100644 malloc/tst-tcache-link-mask.c
 
 diff --git a/malloc/Makefile b/malloc/Makefile
@@ -76,10 +84,10 @@ index 7b704f51..b591885a 100644
  
  $(addprefix $(objpfx), $(tests-link-with-libpthread)): $(shared-thread-library)
 diff --git a/malloc/malloc.c b/malloc/malloc.c
-index 73de627a..e3c01f0a 100644
+index 73de627a..356f980a 100644
 --- a/malloc/malloc.c
 +++ b/malloc/malloc.c
-@@ -328,17 +328,15 @@ verify (MALLOC_USER_SIZE_ALIGNMENT <= MALLOC_ALIGNMENT);
+@@ -328,17 +328,16 @@ verify (MALLOC_USER_SIZE_ALIGNMENT <= MALLOC_ALIGNMENT);
  #endif
  
  /* Safe-Linking:
@@ -95,18 +103,19 @@ index 73de627a..e3c01f0a 100644
 -  ((__typeof (ptr)) ((((size_t) pos) >> 12) ^ ((size_t) ptr)))
 -#define REVEAL_PTR(ptr)  PROTECT_PTR (&ptr, ptr)
 +   Mask the "next" pointers of the single-linked lists of TCache with a
-+   random value chosen for each tcache, and also perform allocation
-+   alignment checks on them.  This mechanism reduces the risk of pointer
-+   hijacking, as was done with Safe-Unlinking in the double-linked lists
-+   of Small-Bins.  The mask does not depend on an address, so a masked
-+   pointer does not reveal where it is stored.  */
++   value chosen for each tcache, and also perform allocation alignment
++   checks on them.  This mechanism reduces the risk of pointer hijacking,
++   as was done with Safe-Unlinking in the double-linked lists of
++   Small-Bins.  The mask combines the address of the tcache with random
++   bits.  The tcache and its chunks are usually in the same heap, so the
++   address of the heap cancels out in a masked pointer.  */
 +#define PROTECT_PTR(cache, ptr) \
 +  ((__typeof (ptr)) ((cache)->link_mask ^ (uintptr_t) (ptr)))
 +#define REVEAL_PTR(cache, ptr)  PROTECT_PTR (cache, ptr)
  
  /*
    The REALLOC_ZERO_BYTES_FREES macro controls the behavior of realloc (p, 0)
-@@ -2609,13 +2607,19 @@ typedef struct tcache_entry
+@@ -2609,13 +2608,19 @@ typedef struct tcache_entry
     overall size low is mildly important.  The 'entries' field is linked list of
     free blocks, while 'num_slots' contains the number of free blocks that can
     be added.  Each bin may allow a different maximum number of free blocks,
@@ -119,15 +128,15 @@ index 73de627a..e3c01f0a 100644
  {
    uint16_t num_slots[TCACHE_MAX_BINS];
    tcache_entry *entries[TCACHE_MAX_BINS];
-+  uint32_t link_mask;
++  uintptr_t link_mask;
  } tcache_perthread_struct;
  
-+#define TCACHE_END(cache) ((tcache_entry *) (uintptr_t) (cache)->link_mask)
++#define TCACHE_END(cache) ((tcache_entry *) (cache)->link_mask)
 +
  static const union
  {
    struct tcache_perthread_struct inactive;
-@@ -2723,13 +2727,13 @@ tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
+@@ -2723,13 +2728,13 @@ tcache_put_n (mchunkptr chunk, size_t tc_idx, tcache_entry **ep, bool mangled)
  
    if (!mangled)
      {
@@ -144,7 +153,7 @@ index 73de627a..e3c01f0a 100644
      }
    --(tcache->num_slots[tc_idx]);
  }
-@@ -2744,15 +2748,15 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
+@@ -2744,15 +2749,15 @@ tcache_get_n (size_t tc_idx, tcache_entry **ep, bool mangled)
    if (!mangled)
      e = *ep;
    else
@@ -163,7 +172,7 @@ index 73de627a..e3c01f0a 100644
  
    ++(tcache->num_slots[tc_idx]);
    e->key = 0;
-@@ -2778,11 +2782,11 @@ tcache_location_large (size_t nb, size_t tc_idx,
+@@ -2778,11 +2783,11 @@ tcache_location_large (size_t nb, size_t tc_idx,
  {
    tcache_entry **tep = &(tcache->entries[tc_idx]);
    tcache_entry *te = *tep;
@@ -177,7 +186,7 @@ index 73de627a..e3c01f0a 100644
        *mangled = true;
      }
  
-@@ -2809,7 +2813,7 @@ tcache_get_large (size_t tc_idx, size_t nb)
+@@ -2809,7 +2814,7 @@ tcache_get_large (size_t tc_idx, size_t nb)
    tcache_entry *te;
    entry = tcache_location_large (nb, tc_idx, &mangled, &te);
  
@@ -186,7 +195,7 @@ index 73de627a..e3c01f0a 100644
      return NULL;
  
    return tcache_get_n (tc_idx, entry, mangled);
-@@ -2832,17 +2836,17 @@ tcache_get_align (size_t nb, size_t alignment)
+@@ -2832,17 +2837,17 @@ tcache_get_align (size_t nb, size_t alignment)
        bool mangled = false;
        size_t csize = 0;
  
@@ -207,7 +216,7 @@ index 73de627a..e3c01f0a 100644
  	  && csize == nb
  	  && PTR_IS_ALIGNED (te, alignment))
  	return tcache_get_n (tc_idx, tep, mangled);
-@@ -2861,8 +2865,8 @@ tcache_double_free_verify (tcache_entry *e)
+@@ -2861,8 +2866,8 @@ tcache_double_free_verify (tcache_entry *e)
        size_t cnt = 0;
        LIBC_PROBE (memory_tcache_double_free, 2, e, tc_idx);
        for (tmp = tcache->entries[tc_idx];
@@ -218,7 +227,7 @@ index 73de627a..e3c01f0a 100644
  	{
  	  if (cnt >= mp_.tcache_count)
  	    malloc_printerr ("free(): too many chunks detected in tcache");
-@@ -2896,13 +2900,13 @@ tcache_thread_shutdown (void)
+@@ -2896,13 +2901,13 @@ tcache_thread_shutdown (void)
       heap for coalescing.  */
    for (i = 0; i < TCACHE_MAX_BINS; ++i)
      {
@@ -234,28 +243,30 @@ index 73de627a..e3c01f0a 100644
  	  e->key = 0;
  	  p = mem2chunk (e);
  	  _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
-@@ -2913,6 +2917,32 @@ tcache_thread_shutdown (void)
+@@ -2913,6 +2918,34 @@ tcache_thread_shutdown (void)
    _int_free_chunk (arena_for_chunk (p), p, chunksize (p));
  }
  
-+/* Choose an odd mask with at least eight set bits and eight clear bits.
++/* Choose an odd mask for the new tcache.  Do not shift the address, so
++   that its upper bits cancel out those of the chunks.  The low 32 bits
++   of the mask have at least eight set bits and eight clear bits.
 +   Limit the number of samples because the caller may hold an arena
 +   lock and random_bits can return the same value repeatedly.  */
-+static uint32_t
++static uintptr_t
 +tcache_link_mask (void)
 +{
 +  int saved_errno = errno;
-+  uint32_t mask;
++  uintptr_t mask;
 +  for (int attempt = 0; attempt < 8; ++attempt)
 +    {
-+      mask = random_bits () | 1;
-+      unsigned int ones = stdc_count_ones (mask);
++      mask = ((uintptr_t) tcache ^ random_bits ()) | 1;
++      unsigned int ones = stdc_count_ones ((uint32_t) mask);
 +      if (ones >= 8 && ones <= 24)
 +	goto out;
 +    }
 +
-+  /* The last sample differs from all zeros or all ones by at most
-+     seven bits.  Flipping every other bit leaves 9 to 23 bits set.
++  /* The low 32 bits differ from all zeros or all ones by at most seven
++     bits.  Flipping every other bit leaves 9 to 23 of them set.
 +     Bit 0 is not flipped, so the mask stays odd.  */
 +  mask ^= 0xaaaaaaaa;
 +
@@ -267,7 +278,7 @@ index 73de627a..e3c01f0a 100644
  /* Initialize tcache.  In the rare case there isn't any memory available,
     later calls will retry initialization.  */
  static void
-@@ -2938,8 +2968,12 @@ tcache_init (mstate av)
+@@ -2938,8 +2971,12 @@ tcache_init (mstate av)
    else
      {
        memset (tcache, 0, bytes);
@@ -281,7 +292,7 @@ index 73de627a..e3c01f0a 100644
      }
  }
  
-@@ -3001,7 +3035,7 @@ __libc_malloc (size_t bytes)
+@@ -3001,7 +3038,7 @@ __libc_malloc (size_t bytes)
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
          {
@@ -290,7 +301,7 @@ index 73de627a..e3c01f0a 100644
  	    return tcache_get (tc_idx);
  	}
        else
-@@ -3422,7 +3456,7 @@ __libc_calloc (size_t n, size_t elem_size)
+@@ -3422,7 +3459,7 @@ __libc_calloc (size_t n, size_t elem_size)
  
        if (__glibc_likely (tc_idx < TCACHE_SMALL_BINS))
  	{
@@ -301,10 +312,10 @@ index 73de627a..e3c01f0a 100644
  	  return __libc_calloc_small (chunksize2usable (nb));
 diff --git a/malloc/tst-tcache-link-mask.c b/malloc/tst-tcache-link-mask.c
 new file mode 100644
-index 00000000..cfb26e17
+index 00000000..bef693be
 --- /dev/null
 +++ b/malloc/tst-tcache-link-mask.c
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,80 @@
 +/* Test the encoding of tcache links.
 +   Copyright The GNU Toolchain Authors.
 +   This file is part of the GNU C Library.
@@ -365,6 +376,10 @@ index 00000000..cfb26e17
 +  uintptr_t mask = stored_link (addr[1]) ^ addr[0];
 +  TEST_COMPARE (stored_link (addr[2]) ^ addr[1], mask);
 +  TEST_COMPARE (mask & 1, 1);
++
++  /* The cache and the chunks are in the same heap, so the upper half of
++     a 64-bit address does not appear in a link.  */
++  TEST_COMPARE (stored_link (addr[1]) >> 31 >> 1, 0);
 +
 +  /* The bin returns its chunks in reverse order and is then empty.  */
 +  for (int i = 2; i >= 0; --i)

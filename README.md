@@ -1,8 +1,8 @@
 # Random per-tcache mask for Safe-Linking in glibc master
 
-This [patch](patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch) replaces the position-dependent encoding of tcache links with a random 32-bit mask per cache. The mask also ends each list in place of NULL. It changes 96 lines of `malloc.c` (65 added, 31 removed), adds the glibc test `malloc/tst-tcache-link-mask` and targets glibc master at `7fd45ac385265c8dab12d562c43fcd32709c7b21` (2.44.9000). All results below compare patched and stock builds of that commit.
+This [patch](patches/0001-malloc-Use-a-random-per-tcache-mask-for-Safe-Linking.patch) replaces the position-dependent encoding of tcache links with one mask per cache, the address of the cache XORed with random bits. The mask also ends each list in place of NULL. The patch changes 99 lines of `malloc.c` (68 added, 31 removed), adds the glibc test `malloc/tst-tcache-link-mask` and targets glibc master at `7fd45ac385265c8dab12d562c43fcd32709c7b21` (2.44.9000). All results below compare patched and stock builds of that commit.
 
-[Build and test](#build-and-test) · [Performance](#performance) · [Summary CSV](results/benchmarks.csv) · [Matched observations](results/paired-times.csv) · [Function cycles](results/function-cycles.csv) · [Instruction counts](results/instructions.csv)
+[Build and test](#build-and-test) · [Limits](#known-limits) · [Performance](#performance) · [Summary CSV](results/benchmarks.csv) · [Matched observations](results/paired-times.csv) · [Function cycles](results/function-cycles.csv) · [Instruction counts](results/instructions.csv)
 
 ## Threat model
 
@@ -12,9 +12,9 @@ ASLR initially hides absolute addresses. The attacker chooses allocation sizes a
 - Access begins at the link field and stops immediately before the next physical chunk's `mchunk_prev_size`. Both words of the next header are excluded, even if a live allocation's usable size would extend into the first word.
 - The attacker has no direct access to chunk headers, tcache control structures, arena state, the process memory map or arbitrary addresses.
 
-## Link representation and limits
+## Link representation
 
-Let `A` be the address of the link field, `D` its signed offset to the successor and `M` the odd 32-bit mask of the cache. Bin heads are plain pointers, and an empty head holds `M`. Only entry links are encoded.
+Let `A` be the address of the link field and `D` its signed offset to the successor. Let `C` be the address of the cache structure and `R` a `random_bits()` value. The mask of the cache is `M = (C XOR R) | 1`, as wide as a pointer. Bin heads are plain pointers, and an empty head holds `M`. Only entry links are encoded.
 
 | Entry | Stock stored word | Patched stored word |
 | --- | --- | --- |
@@ -23,25 +23,44 @@ Let `A` be the address of the link field, `D` its signed offset to the successor
 
 **Terminal links.** Stock reveals the link's 4 KiB region without any offset information. The patched word is always zero and reveals neither an address nor the mask. Encoding NULL instead would expose `M`.
 
-**Nonterminal links.** With a known offset, both stock operands depend on the same unknown address. A reduced candidate set constitutes partial disclosure. Unique recovery requires a single remaining pair. The patched mask is generated independently of the link address. On 64-bit targets, pointer bits above bit 31 remain visible. The low bits of the mask are also visible, because chunk addresses are aligned.
+**Nonterminal links in a thread arena.** With a known offset, both stock operands depend on the same unknown address, and one link can reveal both addresses. The patched cache comes from the arena of its thread, whose heaps are aligned to 64 MiB. For a chunk in the same heap, the heap address cancels in `C XOR (A + D)`. The link then shows only the two positions in the heap, XORed with `R`.
 
-**Multiple observations.** XORing two words encoded with the same mask cancels the mask and reveals the XOR of the targets. Knowing their relative distance need not determine a unique pair. Additional constraints may further narrow the candidates. Multi-link disclosure bounds remain open, and the timing results do not measure residual disclosure.
+**Nonterminal links in the main arena.** This arena has no such alignment, so carries can still depend on its address. In a model with a known page offset and known distances, one link leaves about 2^17 to 2^20 candidates for address bits 12 to 31.
 
-**Integrity.** The scheme does not authenticate links. Moving an encoded link within one cache preserves its decoded value, and writing zero to a link ends the list there. Checks are those of stock: `malloc`, `calloc` and thread exit abort on an unaligned entry before using it. Walks through large bins and aligned lookups read the size of each entry before checking its alignment, so a corrupt link there can crash without a diagnostic.
+Links were read from 10,000 processes per library and program type, on x86-64 with ASLR. The attacker was assumed to know the heap positions and, for forging, the process layouts seen in all other runs. The forging chances are ranges over two series, both program types (PIE and non-PIE) and both targets.
+
+| One link read in a thread arena | Stock | Patched |
+| --- | ---: | ---: |
+| Address recovered | 100% | 0% |
+| Part of address bits 32 to 47 visible | 100% | 0% |
+| Best chance to forge a link to TLS or a libc function | 1/14,000 to 1/17,000 | 1/40,000 to 1/50,000 |
+
+## Known limits
+
+- **Chunks in another heap.** The heap addresses do not cancel if a chunk lies in another heap than the cache, for example because a thread frees a chunk of the main arena. In a non-PIE program, such a link shows bits 32 to 47 of the thread heap address. Together with a link to one of the thread's own chunks, it left 17 possible heaps in the test above.
+- **Several links.** XORing two words from one cache cancels the mask and reveals the XOR of the targets. With known distances, several links reveal roughly the address bits below the largest distance. In a thread heap this can give the position of the chunks in the heap, but not the address of the heap.
+- **Predictable random bits.** `random_bits()` reads the clock and is not cryptographically secure. The four bytes of its result always XOR to zero, so it has at most 24 bits of entropy. Samples may be correlated or repeated, and a stuck clock yields a predictable value. Without ASLR, these bits are the only unknown part of the mask.
+- **Overwriting without reading.** This is outside the threat model. An attacker who knows the heap positions and can only overwrite a link has to guess just the random bits to redirect it within the same heap, at best 1 in 2^24, or fewer values if the creation time of the cache is roughly known. With stock, the attacker has to guess the heap address instead, estimated at 2^18 values in a thread arena and at least 2^28 in the main arena of a PIE program.
+- **Integrity.** The scheme does not authenticate links. Moving an encoded link within one cache preserves its decoded value, and writing zero to a link ends the list there. An attacker who reads a link and knows how two addresses relate can redirect it, as with stock. Checks are those of stock: `malloc`, `calloc` and thread exit abort on an unaligned entry before using it. Walks through large bins and aligned lookups read the size of each entry before checking its alignment, so a corrupt link there can crash without a diagnostic.
 
 ## Implementation
 
 - The mask is odd, so it never equals a chunk address. Tests against NULL become tests against `TCACHE_END`. The two dummy caches stay all zero, because a zero head equals a zero mask.
-- `tcache_link_mask` samples clock-based `random_bits()` after the cache has been allocated, preserves `errno` and requires 8 to 24 set bits. Stock applies a similar check to `tcache_key`. `tcache_init` can run under an arena lock, so retries stop after 8 attempts. XORing the last sample with `0xaaaaaaaa` then gives 9 to 23 set bits and keeps the mask odd.
+- `tcache_link_mask` computes `((uintptr_t) tcache ^ random_bits ()) | 1` after the cache has been allocated and preserves `errno`. `tcache` is the address of the cache structure, not of the thread-local variable that points to it. The address is not shifted, so that its upper bits cancel as well.
+- The low 32 bits of the mask must have 8 to 24 set bits. Stock applies a similar check to `tcache_key`. `tcache_init` can run under an arena lock, so retries stop after 8 attempts. XORing the last sample with `0xaaaaaaaa` then gives 9 to 23 set bits and keeps the mask odd.
 - Everything else is left as in stock, including how bin heads are read and written.
-- Clock-derived masks are not cryptographically secure. Samples may be correlated or repeated, and a stuck clock yields a predictable mask. Fork copies the calling thread's cache and mask. Mask generation adds no startup `getrandom` request.
+- Fork copies the calling thread's cache and mask. Mask generation adds no startup `getrandom` request.
 - Thread exit drains the cache with its saved mask. The mask stays in the freed cache structure, which the threat model places out of reach.
 - On x86-64, `tcache_perthread_struct` grows from 760 to 768 bytes. `.rodata` grows by 32 bytes, and `.data.rel.ro`, `.relr.dyn` and thread-local storage keep their sizes.
 
 ## Alternatives considered
 
-- **Encoded bin heads.** Masking the heads as well and storing NULL as zero removes the end marker and simplifies the list walks. Stored links are identical, so disclosure does not change. Batches of 25 at 1 KiB took 2.6% to 9.7% longer than with this patch (36 pairs, same commit and host), so heads stay plain.
-- **The tcache address as the mask.** This would avoid the mask load. With a known distance between the tcache and a chunk, both operands of the encoding would again depend on one unknown address, as in stock.
+- **`random_bits()` alone.** An earlier revision used a 32-bit mask from this source only. One link from a thread arena and the known position of its target gave the address in every process, because the four bytes of the mask are not independent. Address bits above bit 31 stayed visible.
+- **The cache address alone.** Thread heap addresses would cancel as well, but links could be forged from known heap positions without reading one.
+- **A shifted cache address.** With `>> 12` as in stock, the upper bits do not cancel, and both operands of the encoding again depend on one unknown address.
+- **Addresses outside the heap.** The addresses of thread-local variables, libc data and stack variables have a fixed distance to valuable targets, so a link to such a target could be forged without knowing any absolute address.
+- **OR or AND instead of XOR.** Either exposes the random bits wherever the address bit is known to be zero (OR) or one (AND).
+- **Encoded bin heads.** Masking the heads as well and storing NULL as zero removes the end marker and simplifies the list walks. Stored links are identical, so disclosure does not change. Batches of 25 at 1 KiB took 2.6% to 9.7% longer than with plain heads (36 pairs, same commit and host, measured with the earlier 32-bit mask), so heads stay plain.
 
 ## Performance
 
@@ -49,57 +68,62 @@ Each percentage is the median of `100 × (patched / stock − 1)` in time per it
 
 | Driver | Cores | Workload | Patched vs stock | Faster |
 | :--- | :---: | :--- | ---: | ---: |
-| `tcache` | P | 64 B, 4-slot | +9.66% | 1/36 |
-| `tcache` | P | 64 B, 1-slot | −1.76% | 25/36 |
-| `tcache` | P | 1 KiB, 4-slot | +10.18% | 3/36 |
-| `tcache` | P | 1 KiB, 1-slot | −1.75% | 23/36 |
-| `tcache` | E | 64 B, 4-slot | +1.15% | 11/36 |
-| `tcache` | E | 64 B, 1-slot | +0.31% | 15/36 |
-| `tcache` | P | 2 KiB, 4-slot (`2 MiB` limit) | +6.62% | 0/36 |
-| `tcache` | P | 2 KiB, 1-slot (`2 MiB` limit) | +2.42% | 7/36 |
-| `tcache` | P | 8 KiB, 4-slot (`2 MiB` limit) | +6.63% | 2/36 |
-| `tcache` | P | 8 KiB, 1-slot (`2 MiB` limit) | +2.70% | 3/36 |
-| `simple` | P | 64 B, single-thread (×25) | +3.72% | 7/36 |
-| `simple` | P | 64 B, single-thread (×400) | +0.86% | 7/36 |
-| `simple` | P | 64 B, main arena after thread creation (×25) | +4.84% | 0/36 |
-| `simple` | P | 1 KiB, single-thread (×25) | +1.72% | 12/36 |
-| `simple` | P | 1 KiB, single-thread (×400) | −0.35% | 28/36 |
-| `simple` | P | 1 KiB, main arena after thread creation (×25) | +3.75% | 1/36 |
-| `thread` | Hybrid | 16 workers, mixed sizes | +0.95% | 14/36 |
+| `tcache` | P | 64 B, 4-slot | +10.72% | 1/36 |
+| `tcache` | P | 64 B, 1-slot | −1.41% | 24/36 |
+| `tcache` | P | 1 KiB, 4-slot | +10.04% | 1/36 |
+| `tcache` | P | 1 KiB, 1-slot | −0.81% | 21/36 |
+| `tcache` | E | 64 B, 4-slot | +2.64% | 7/36 |
+| `tcache` | E | 64 B, 1-slot | +2.88% | 10/36 |
+| `tcache` | P | 2 KiB, 4-slot (`2 MiB` limit) | −0.11% | 19/36 |
+| `tcache` | P | 2 KiB, 1-slot (`2 MiB` limit) | +1.59% | 11/36 |
+| `tcache` | P | 8 KiB, 4-slot (`2 MiB` limit) | −0.71% | 21/36 |
+| `tcache` | P | 8 KiB, 1-slot (`2 MiB` limit) | +1.30% | 8/36 |
+| `simple` | P | 64 B, single-thread (×25) | +3.10% | 9/36 |
+| `simple` | P | 64 B, single-thread (×100) | +3.45% | 6/36 |
+| `simple` | P | 64 B, single-thread (×400) | +1.59% | 3/36 |
+| `simple` | P | 64 B, main arena after thread creation (×25) | −5.36% | 31/36 |
+| `simple` | P | 1 KiB, single-thread (×25) | +1.45% | 11/36 |
+| `simple` | P | 1 KiB, single-thread (×400) | −0.44% | 25/36 |
+| `simple` | P | 1 KiB, main arena after thread creation (×25) | −2.90% | 35/36 |
+| `thread` | Hybrid | 16 workers, mixed sizes | +1.14% | 14/36 |
 
-Driver names refer to `bench-malloc-tcache`, `bench-malloc-simple` and `bench-malloc-thread`. `P` and `E` denote performance and efficiency cores. `Hybrid` allows all cores (`0–19`). Only the 2 KiB and 8 KiB workloads set `glibc.malloc.tcache_max=2097152`. All other `simple` batches stayed between `−0.50%` and `+2.69%`.
+Driver names refer to `bench-malloc-tcache`, `bench-malloc-simple` and `bench-malloc-thread`. `P` and `E` denote performance and efficiency cores. `Hybrid` allows all cores (`0–19`). Only the 2 KiB and 8 KiB workloads set `glibc.malloc.tcache_max=2097152`. All other `simple` batches stayed between `−1.05%` and `+2.54%`.
 
-**Four-slot loop.** `malloc` and `free` must load the mask, whereas stock derives its mask from an address already in a register. This makes the four-slot P-core loops about 10% slower for small bins and about 7% slower for large bins. All three runs agree on both figures to within one percentage point.
+To separate the design from code placement, the same drivers were also run with the code of `malloc` and `free` moved by 0, 16, 32 and 48 bytes, without changing any instruction (12 pairs each).
 
-**One-slot loop.** The small-bin one-slot result on P cores is not stable. Its median was about −1.8% in the first two runs and positive in the third (+3.2% at 64 B and +7.4% at 1 KiB).
+**Four-slot loop.** `malloc` and `free` must load the mask, whereas stock derives its mask from an address already in a register. This makes the four-slot P-core loops about 10% slower for small bins. All three runs agree on this to within 1.3 percentage points, and moving the code gave +9.1% to +11.2%. Large bins changed by less than 1%. The earlier revision with a 32-bit mask was about 7% slower there, although it executes the same number of instructions. The cause of this difference is unknown. The E-core result varied between +0.7% and +4.0% in the three runs and between −0.2% and +6.2% with moved code.
 
-**Batches of 25.** `simple` batches of 25 in the main arena are up to 5% slower. The largest changes occur after a thread has been created, at +4.84% for 64 B and +3.75% for 1 KiB.
+**One-slot loop.** The small-bin one-slot result on P cores is not stable. Its median was +5.2% at 1 KiB in the first run and −1.7% in the other two.
+
+**Batches in the main arena.** Single-threaded `simple` batches of 64 B are up to 3.5% slower. Batches of 25 after a thread has been created were faster than stock. **This should not be credited to the design.** Another build whose `malloc` and `free` had the same instructions at other addresses was 4.34% slower at 64 B, and moving this one by 16 bytes gave +2.6% and +3.7% in two series. The cause is unknown.
+
+**Threads.** `bench-malloc-thread` with 16 workers was +0.5%, +0.9% and +1.4% slower in the three runs, and +0.6% to +3.2% with moved code.
 
 **Cycles inside `malloc` and `free`.** These are user cycles per iteration of `bench-malloc-thread`, sampled with `perf` in separate runs. Changes are medians of paired ratios.
 
 | Workers | Function | Stock | Patched | Change | Fewer cycles |
 | ---: | :--- | ---: | ---: | ---: | ---: |
-| 1 (P cores) | `malloc` | 12.50 | 12.89 | +3.42% | 5/36 |
-| 1 (P cores) | `free` | 10.50 | 10.46 | −0.34% | 22/36 |
-| 1 (P cores) | Both | 23.04 | 23.32 | +0.96% | 6/36 |
-| 16 (all cores) | Both | 30.26 | 30.33 | −0.14% | 4/8 |
+| 1 (P cores) | `malloc` | 12.52 | 13.15 | +5.06% | 1/36 |
+| 1 (P cores) | `free` | 10.43 | 10.31 | −1.14% | 21/36 |
+| 1 (P cores) | Both | 23.02 | 23.43 | +1.88% | 2/36 |
+| 16 (all cores) | Both | 29.90 | 30.51 | +2.00% | 0/18 |
 
 **Instructions and loads.** These are retired user events per `malloc`/`free` pair in the four-slot loop of `bench-malloc-tcache` on P cores, including the loop itself. Each value is the median of 12 `perf` runs. The one-slot loop shows the same differences.
 
 | Block size | Event | Stock | Patched | Change |
 | :--- | :--- | ---: | ---: | ---: |
-| 64 B, 1 KiB | Instructions | 81 | 79 | −2 |
+| 64 B, 1 KiB | Instructions | 81 | 80 | −1 |
 | 64 B, 1 KiB | Loads | 20 | 22 | +2 |
 | 64 B, 1 KiB | Stores | 10 | 10 | 0 |
 | 2 KiB, 8 KiB (`2 MiB` limit) | Instructions | 105 | 108 | +3 |
 | 2 KiB, 8 KiB (`2 MiB` limit) | Loads | 24 | 27 | +3 |
 | 2 KiB, 8 KiB (`2 MiB` limit) | Stores | 11 | 12 | +1 |
 
-In the disassembly, the small-bin hit path has 29 instructions in `malloc` (stock 30) and 32 in `free` (stock 33). Small bins are therefore slower despite executing fewer instructions, which points to the added mask loads. The counts depend on the compiler and the architecture.
+In the disassembly, the small-bin hit path has 29 instructions in `malloc` (stock 30) and 33 in `free` (as in stock). Small bins are therefore slower despite executing one instruction fewer, which points to the added mask loads. The counts depend on the compiler and the architecture.
 
 ### Dataset and host details
 
-[Summary CSV](results/benchmarks.csv) reports all 35 metrics with faster counts and observed ranges. [Matched observations](results/paired-times.csv) contain all 1,260 pairs from three runs (`x1`, `x2`, `x3`) of 12 balanced blocks each. All pairs of the three runs are included. A few launches were disturbed, and single pairs differ by up to 23%. They are kept, and the medians are robust to them.
+[Summary CSV](results/benchmarks.csv) reports all 35 metrics with faster counts and observed ranges. [Matched observations](results/paired-times.csv) contain all 1,260 pairs from three runs (`c1`, `c2`, `c3`) of 12 balanced blocks each. All pairs of the three runs are included. Some launches were disturbed, and single pairs differ by up to 46%. They are kept, and the medians are robust to them. The earlier revision ran in the same blocks as a third library, so the position columns count three libraries.
 
 Measurements used the three unmodified drivers of the same master commit on one Core i5-13600K with Linux 7.0.0-56-generic, the `powersave` governor, GCC 15.2.0 and GNU ld 2.46. Each process used the loader and `libm` of the stock build, and the runner verified the resolved `libc.so.6` digest before timing. Single-worker runs executed six concurrent blocks pinned to CPUs `0,2,4,6,8,10` (P) or `12–17` (E). 16-worker runs ran one process at a time across CPUs `0–19`. Results describe this configuration only. No other CPU was measured, and the patch was not built or tested on AArch64.
 
@@ -107,9 +131,9 @@ Measurements used the three unmodified drivers of the same master commit on one 
 
 On Linux x86-64, a clean master build with the patch passed 324 checks with 43 unsupported HugeTLB tests and zero failures ([malloc test summary](results/malloc-check.sum)). On Linux i686 (`-m32 -march=i686`), a clean build passed 319 checks with 43 unsupported and zero failures ([i686 malloc summary](results/i686-malloc-check.sum)). Stock master passed 321 with 42 unsupported. The difference is the new test. See [check totals](results/check-totals.txt) for top-level and external test counts.
 
-The timed x86-64 library comes from an earlier clean build of the same `malloc.c`. Only the new test and its Makefile entries differ, and the two `libc.so` files disassemble identically.
+The timed x86-64 library is the one that passed these tests.
 
-The new glibc test `tst-tcache-link-mask` checks the stored links and passed in all variants that ran. It fails on stock master. The test removes memory tags before comparing addresses, because under MTE `malloc` returns tagged pointers while links hold untagged ones. This was checked on x86-64 with emulated tags, not on MTE hardware.
+The new glibc test `tst-tcache-link-mask` checks the stored links, including that the upper half of a 64-bit address does not appear in them, and passed in all variants that ran. It fails on stock master. The test removes memory tags before comparing addresses, because under MTE `malloc` returns tagged pointers while links hold untagged ones. This was checked on x86-64 with emulated tags, not on MTE hardware.
 
 External tests exercise [lifecycle and sorted bins](tests/run.sh), [terminal links and unaligned-link detection](tests/unaligned.c), [early allocations and new namespaces](tests/early.sh), [startup error handling](tests/startup.py) and [lazy initialization under seccomp](tests/seccomp.c). All 63 external checks passed on x86-64. On i686, all 5 `unaligned.c` checks and 35 startup fault-injection, lifecycle and sorted-bin checks passed. Static GNU Hurd remains untested.
 
@@ -144,4 +168,4 @@ env -i build/elf/ld.so --inhibit-cache --library-path build build/seccomp cached
 env -i GLIBC_TUNABLES=glibc.malloc.tcache_count=0 build/elf/ld.so --inhibit-cache --library-path build build/seccomp disabled
 ```
 
-The external tests check for version `2.44.9000`. The patch can also be applied with `git am`.
+The external tests check for version `2.44.9000`. The patch can also be applied with `git am`. It still applied to master at `e60f6760e9b4d178968e48ae31a54cbfcb1ab32d` on 2026-12-30.
